@@ -1,0 +1,496 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
+
+class Contract extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'contract_id',
+        'reference',
+        'property_id',
+        'property_name',
+        'property_owner',
+        'property_type',
+        'address',
+        'unit_id',
+        'unit_number',
+        'tenant_id',
+        'tenant_name',
+        'tenant_contact',
+        'tenant_email',
+        'tenant_id_number',
+        'start_date',
+        'end_date',
+        'terminated_at',
+        'termination_reason',
+        'terminated_by',
+        'rent_amount',
+        'security_deposit',
+        'parking_fees',
+        'ejari_registration_fees',
+        'administration_fees',
+        'attestation_fees',
+        'booking_fees',
+        'guarantee_cheque',
+        'commission_fees',
+        'sewerage_fees',
+        'agent_commission',
+        'vat_percent',
+        'payment_frequency',
+        'number_of_installments',
+        'fees_installments',
+        'commission_company',
+        'commission_sales_person',
+        'commission_agent',
+        'include_utilities',
+        'include_internet',
+        'include_cleaning',
+        'include_parking',
+        'status',
+        'contract_type',
+        'notes',
+        'installment_schedule',
+        'manual_installments',
+        'cheque_details',
+        'receipt_voucher_pdf'
+    ];
+
+    protected $casts = [
+        'start_date' => 'date',
+        'end_date' => 'date',
+        'terminated_at' => 'datetime',
+        'rent_amount' => 'decimal:2',
+        'security_deposit' => 'decimal:2',
+        'parking_fees' => 'decimal:2',
+        'ejari_registration_fees' => 'decimal:2',
+        'administration_fees' => 'decimal:2',
+        'attestation_fees' => 'decimal:2',
+        'booking_fees' => 'decimal:2',
+        'guarantee_cheque' => 'decimal:2',
+        'commission_fees' => 'decimal:2',
+        'sewerage_fees' => 'decimal:2',
+        'agent_commission' => 'decimal:2',
+        'vat_percent' => 'decimal:2',
+        'commission_company' => 'decimal:2',
+        'commission_sales_person' => 'decimal:2',
+        'commission_agent' => 'decimal:2',
+        'include_utilities' => 'boolean',
+        'include_internet' => 'boolean',
+        'include_cleaning' => 'boolean',
+        'include_parking' => 'boolean',
+        'installment_schedule' => 'json',
+        'manual_installments' => 'json',
+        'cheque_details' => 'json'
+    ];
+
+
+    /**
+     * Generate unique contract ID
+     */
+    public static function generateContractId()
+    {
+        $year = date('Y');
+        $prefix = "CON-{$year}-";
+        
+        // Get the last contract number for this year
+        $lastContract = self::where('contract_id', 'like', $prefix . '%')
+            ->orderBy('contract_id', 'desc')
+            ->first();
+
+        if ($lastContract) {
+            $lastNumber = (int) substr($lastContract->contract_id, -5);
+            $newNumber = $lastNumber + 1;
+        } else {
+            $newNumber = 1;
+        }
+
+        return $prefix . str_pad($newNumber, 5, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Calculate total contract value
+     */
+    public function getTotalValueAttribute()
+    {
+        return $this->rent_amount + 
+               $this->security_deposit + 
+               $this->parking_fees + 
+               $this->ejari_registration_fees + 
+               $this->administration_fees + 
+               $this->attestation_fees + 
+               $this->booking_fees + 
+               $this->guarantee_cheque + 
+               $this->commission_fees + 
+               $this->sewerage_fees + 
+               $this->agent_commission;
+    }
+
+    /**
+     * Calculate VAT amount
+     */
+    public function getVatAmountAttribute()
+    {
+        if ($this->property_type === 'Commercial' || $this->property_type === 'Industrial') {
+            return ($this->rent_amount * $this->vat_percent) / 100;
+        }
+        return 0;
+    }
+
+    /**
+     * Check if contract is active
+     */
+    public function getIsActiveAttribute()
+    {
+        return $this->status === 'active' && 
+               $this->start_date <= now() && 
+               $this->end_date >= now();
+    }
+
+    /**
+     * Check if contract is expired
+     */
+    public function getIsExpiredAttribute()
+    {
+        return $this->end_date < now();
+    }
+
+    /**
+     * Get days until expiry
+     */
+    public function getDaysUntilExpiryAttribute()
+    {
+        if ($this->end_date >= now()) {
+            return now()->diffInDays($this->end_date);
+        }
+        return 0;
+    }
+
+    /**
+     * Scope for filtering by status
+     */
+    // public function scopeByStatus($query, $status)
+    // {
+    //     return $query->where('status', $status);
+    // }
+
+
+    /**
+     * Scope for contracts expiring soon
+     */
+    // public function scopeExpiringSoon($query, $days = 30)
+    // {
+    //     return $query->where('end_date', '>=', now())
+    //                 ->where('end_date', '<=', now()->addDays($days));
+    // }
+
+    /**
+     * Get formatted contract period
+     */
+    public function getContractPeriodAttribute()
+    {
+        return $this->start_date->format('d/m/Y') . ' - ' . $this->end_date->format('d/m/Y');
+    }
+
+    /**
+     * Get contract duration in months
+     */
+    public function getDurationMonthsAttribute()
+    {
+        return $this->start_date->diffInMonths($this->end_date);
+    }
+
+    // ========================================
+    // RELATIONSHIPS
+    // ========================================
+
+    /**
+     * Get the tenant associated with the contract
+     */
+    public function tenant()
+    {
+        return $this->belongsTo(Contact::class, 'tenant_id');
+    }
+
+    /**
+     * Get the property associated with the contract
+     */
+    public function property()
+    {
+        return $this->belongsTo(Property::class, 'property_id');
+    }
+
+    /**
+     * Get the unit associated with the contract
+     */
+    public function unit()
+    {
+        return $this->belongsTo(Unit::class, 'unit_id');
+    }
+
+    /**
+     * Get all cheques for this contract
+     */
+    public function cheques()
+    {
+        return $this->hasMany(Cheque::class, 'contract_id');
+    }
+
+    /**
+     * Get all payment plans for this contract
+     */
+    public function paymentPlans()
+    {
+        return $this->hasMany(PaymentPlan::class, 'contract_id');
+    }
+
+    /**
+     * Get all invoices for this contract
+     */
+    public function invoices()
+    {
+        return $this->hasMany(Invoice::class, 'contract_id');
+    }
+
+    /**
+     * Get security deposit for this contract
+     */
+    public function securityDepositRecord()
+    {
+        return $this->hasOne(SecurityDeposit::class, 'contract_id');
+    }
+
+    /**
+     * Get journal entries for this contract
+     */
+    public function journalEntries()
+    {
+        return $this->hasMany(JournalEntry::class, 'contract_id');
+    }
+
+    /**
+     * Get pending cheques
+     */
+    public function pendingCheques()
+    {
+        return $this->cheques()->whereIn('status', ['new', 'submitted', 'pending']);
+    }
+
+    /**
+     * Get cleared cheques
+     */
+    public function clearedCheques()
+    {
+        return $this->cheques()->where('status', 'cleared');
+    }
+
+    /**
+     * Get bounced cheques
+     */
+    public function bouncedCheques()
+    {
+        return $this->cheques()->where('status', 'bounced');
+    }
+
+    /**
+     * Get contract installments (payment plan)
+     */
+    public function installments()
+    {
+        return $this->hasMany(ContractInstallment::class, 'contract_id');
+    }
+
+    /**
+     * Get contract history (invoices, comments, notes)
+     */
+    public function history()
+    {
+        return $this->hasMany(ContractHistory::class, 'contract_id');
+    }
+
+    /**
+     * Get contract audit logs
+     */
+    public function auditLogs()
+    {
+        return $this->hasMany(ContractAuditLog::class, 'contract_id');
+    }
+
+    /**
+     * Boot method to handle unit status changes
+     */
+    protected static function boot()
+    {
+        parent::boot();
+
+        static::creating(function ($contract) {
+            if (empty($contract->contract_id)) {
+                $contract->contract_id = self::generateContractId();
+            }
+        });
+
+        static::created(function ($contract) {
+            // Change unit status to occupied when contract is created
+            if ($contract->unit_id) {
+                $unit = Unit::find($contract->unit_id);
+                if ($unit && $unit->isAvailableForContract()) {
+                    $unit->changeStatus(
+                        'occupied',
+                        'contract_created',
+                        $contract->id,
+                        auth()->id(),
+                        "Unit status changed to occupied due to contract creation: {$contract->contract_id}"
+                    );
+                }
+            }
+        });
+
+        static::deleted(function ($contract) {
+            // Change unit status back to vacant when contract is deleted
+            if ($contract->unit_id) {
+                $unit = Unit::find($contract->unit_id);
+                if ($unit) {
+                    $unit->changeStatus(
+                        'vacant',
+                        'contract_terminated',
+                        $contract->id,
+                        auth()->id(),
+                        "Unit status changed to vacant due to contract termination: {$contract->contract_id}"
+                    );
+                }
+            }
+        });
+    }
+
+    /**
+     * Get the user who terminated this contract
+     */
+    public function terminatedBy()
+    {
+        return $this->belongsTo(User::class, 'terminated_by');
+    }
+
+    /**
+     * Get the receipts for this contract
+     */
+    public function receipts()
+    {
+        return $this->hasMany(ContractReceipt::class);
+    }
+
+    /**
+     * Compute the current status of the contract based on dates and termination
+     */
+    public function getCurrentStatusAttribute(): string
+    {
+        // If manually terminated, return terminated
+        if ($this->terminated_at) {
+            return 'terminated';
+        }
+
+        $now = now();
+        $startDate = $this->start_date;
+        $endDate = $this->end_date;
+
+        // If current date is before start date, it's not yet active
+        if ($now->lt($startDate)) {
+            return 'pending';
+        }
+
+        // If current date is between start and end date (inclusive), it's active
+        if ($now->between($startDate, $endDate)) {
+            return 'active';
+        }
+
+        // If current date is after end date, it's expired
+        return 'expired';
+    }
+
+    /**
+     * Check if contract is currently active
+     */
+    public function isActive(): bool
+    {
+        return $this->getCurrentStatusAttribute() === 'active';
+    }
+
+    /**
+     * Check if contract is terminated
+     */
+    public function isTerminated(): bool
+    {
+        return $this->getCurrentStatusAttribute() === 'terminated';
+    }
+
+    /**
+     * Check if contract is expired
+     */
+    public function isExpired(): bool
+    {
+        return $this->getCurrentStatusAttribute() === 'expired';
+    }
+
+    /**
+     * Terminate the contract
+     */
+    public function terminate(string $reason = null, int $terminatedBy = null): bool
+    {
+        if ($this->isTerminated()) {
+            return false; // Already terminated
+        }
+
+        $this->update([
+            'terminated_at' => now(),
+            'termination_reason' => $reason,
+            'terminated_by' => $terminatedBy ?? auth()->id(),
+        ]);
+
+        // Update unit status to vacant
+        if ($this->unit_id) {
+            $unit = Unit::find($this->unit_id);
+            if ($unit) {
+                $unit->changeStatus(
+                    'vacant',
+                    'contract_terminated',
+                    $this->id,
+                    $terminatedBy ?? auth()->id(),
+                    "Unit status changed to vacant due to contract termination: {$this->contract_id}"
+                );
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Scope for active contracts
+     */
+    // public function scopeActive($query)
+    // {
+    //     return $query->whereNull('terminated_at')
+    //                 ->where('start_date', '<=', now())
+    //                 ->where('end_date', '>=', now());
+    // }
+
+    /**
+     * Scope for expired contracts
+     */
+    // public function scopeExpired($query)
+    // {
+    //     return $query->whereNull('terminated_at')
+    //                 ->where('end_date', '<', now());
+    // }
+
+    /**
+     * Scope for terminated contracts
+     */
+    // public function scopeTerminated($query)
+    // {
+    //     return $query->whereNotNull('terminated_at');
+    // }
+}
