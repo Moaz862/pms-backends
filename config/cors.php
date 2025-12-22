@@ -26,6 +26,10 @@ return [
         'http://127.0.0.1:3001',
         'https://pms-uae.vercel.app',
         'https://tenancyplus2.dev',
+        'https://www.tenancyplus2.dev',
+        'https://alsarouj.com',
+        'https://www.alsarouj.com',
+        'https://property.alsarouj.com',
         // Allow all origins for mobile app development (remove in production)
         '*',
     ],
