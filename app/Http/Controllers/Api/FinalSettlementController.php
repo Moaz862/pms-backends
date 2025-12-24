@@ -102,7 +102,7 @@ class FinalSettlementController extends Controller
             $validator = Validator::make($request->all(), [
                 'contract_id' => 'required|exists:contracts,id',
                 'actual_move_out_date' => 'required|date',
-                'early_termination_months' => 'nullable|integer|min:0|max:12',
+                'early_termination_penalty' => 'nullable|numeric|min:0',
                 'overstay_daily_rate' => 'nullable|numeric|min:0',
                 'damage_deductions' => 'nullable|numeric|min:0',
                 'cleaning_charges' => 'nullable|numeric|min:0',
@@ -124,7 +124,7 @@ class FinalSettlementController extends Controller
 
             // Prepare additional data
             $additionalData = [
-                'early_termination_months' => $request->early_termination_months ?? 1,
+                'early_termination_penalty' => $request->early_termination_penalty ?? 0,
                 'overstay_daily_rate' => $request->overstay_daily_rate,
                 'damage_deductions' => $request->damage_deductions ?? 0,
                 'cleaning_charges' => $request->cleaning_charges ?? 0,
@@ -180,7 +180,7 @@ class FinalSettlementController extends Controller
             $validator = Validator::make($request->all(), [
                 'contract_id' => 'required|exists:contracts,id',
                 'actual_move_out_date' => 'required|date',
-                'early_termination_months' => 'nullable|integer|min:0|max:12',
+                'early_termination_penalty' => 'nullable|numeric|min:0',
                 'overstay_daily_rate' => 'nullable|numeric|min:0',
                 'damage_deductions' => 'nullable|numeric|min:0',
                 'cleaning_charges' => 'nullable|numeric|min:0',
@@ -206,7 +206,7 @@ class FinalSettlementController extends Controller
 
             // Prepare additional data
             $additionalData = [
-                'early_termination_months' => $request->early_termination_months ?? 1,
+                'early_termination_penalty' => $request->early_termination_penalty ?? 0,
                 'overstay_daily_rate' => $request->overstay_daily_rate,
                 'damage_deductions' => $request->damage_deductions ?? 0,
                 'cleaning_charges' => $request->cleaning_charges ?? 0,
@@ -272,6 +272,7 @@ class FinalSettlementController extends Controller
 
             $validator = Validator::make($request->all(), [
                 'actual_move_out_date' => 'sometimes|date',
+                'early_termination_penalty' => 'nullable|numeric|min:0',
                 'damage_deductions' => 'nullable|numeric|min:0',
                 'cleaning_charges' => 'nullable|numeric|min:0',
                 'inspection_deductions' => 'nullable|numeric|min:0',
@@ -297,7 +298,7 @@ class FinalSettlementController extends Controller
                 $actualMoveOutDate = Carbon::parse($request->actual_move_out_date);
 
                 $additionalData = [
-                    'early_termination_months' => $request->early_termination_months ?? 1,
+                    'early_termination_penalty' => $request->early_termination_penalty ?? $settlement->early_termination_penalty ?? 0,
                     'overstay_daily_rate' => $request->overstay_daily_rate,
                     'damage_deductions' => $request->damage_deductions ?? $settlement->damage_deductions,
                     'cleaning_charges' => $request->cleaning_charges ?? $settlement->cleaning_charges,
@@ -322,8 +323,8 @@ class FinalSettlementController extends Controller
 
                 $settlement->update($calculationResult);
             } else {
-                // Just update the provided fields
-                $settlement->update($request->only([
+                // Just update the provided fields without recalculation
+                $updateData = $request->only([
                     'damage_deductions',
                     'cleaning_charges',
                     'inspection_deductions',
@@ -333,11 +334,50 @@ class FinalSettlementController extends Controller
                     'bounced_cheque_penalties',
                     'late_payment_penalties',
                     'other_charges',
+                    'early_termination_penalty',
                     'deduction_notes',
                     'other_charges_notes',
                     'internal_notes',
                     'status',
-                ]));
+                ]);
+
+                // Recalculate totals if charges/deductions changed
+                if (array_intersect_key($updateData, array_flip([
+                    'damage_deductions', 'cleaning_charges', 'inspection_deductions', 'other_deductions',
+                    'utility_charges', 'maintenance_charges', 'bounced_cheque_penalties', 
+                    'late_payment_penalties', 'other_charges', 'early_termination_penalty'
+                ]))) {
+                    $contract = Contract::with(['tenant', 'property', 'unit'])->findOrFail($settlement->contract_id);
+                    $actualMoveOutDate = Carbon::parse($settlement->actual_move_out_date);
+                    
+                    $additionalData = [
+                        'early_termination_penalty' => $updateData['early_termination_penalty'] ?? $settlement->early_termination_penalty ?? 0,
+                        'overstay_daily_rate' => $settlement->overstay_daily_rate,
+                        'damage_deductions' => $updateData['damage_deductions'] ?? $settlement->damage_deductions,
+                        'cleaning_charges' => $updateData['cleaning_charges'] ?? $settlement->cleaning_charges,
+                        'inspection_deductions' => $updateData['inspection_deductions'] ?? $settlement->inspection_deductions,
+                        'other_deductions' => $updateData['other_deductions'] ?? $settlement->other_deductions,
+                        'utility_charges' => $updateData['utility_charges'] ?? $settlement->utility_charges,
+                        'maintenance_charges' => $updateData['maintenance_charges'] ?? $settlement->maintenance_charges,
+                        'bounced_cheque_penalties' => $updateData['bounced_cheque_penalties'] ?? $settlement->bounced_cheque_penalties,
+                        'late_payment_penalties' => $updateData['late_payment_penalties'] ?? $settlement->late_payment_penalties,
+                        'other_charges' => $updateData['other_charges'] ?? $settlement->other_charges,
+                        'deduction_notes' => $updateData['deduction_notes'] ?? $settlement->deduction_notes,
+                        'other_charges_notes' => $updateData['other_charges_notes'] ?? $settlement->other_charges_notes,
+                        'internal_notes' => $updateData['internal_notes'] ?? $settlement->internal_notes,
+                        'actual_move_out_date' => $settlement->actual_move_out_date,
+                    ];
+
+                    $calculationResult = $this->settlementService->calculateSettlement(
+                        $contract,
+                        $actualMoveOutDate,
+                        $additionalData
+                    );
+
+                    $settlement->update($calculationResult);
+                } else {
+                    $settlement->update($updateData);
+                }
             }
 
             DB::commit();
@@ -455,6 +495,35 @@ class FinalSettlementController extends Controller
         } catch (\Exception $e) {
             Log::error('Error fetching contract details: ' . $e->getMessage());
             return response()->json(['error' => $e->getMessage()], 404);
+        }
+    }
+
+    /**
+     * Download settlement as PDF
+     */
+    public function download($id)
+    {
+        try {
+            $settlement = FinalSettlement::with([
+                'contract',
+                'tenant',
+                'property',
+                'unit',
+                'creator',
+                'approver'
+            ])->findOrFail($id);
+
+            // Generate PDF using DomPDF or similar
+            $pdf = \PDF::loadView('pdfs.final-settlement', [
+                'settlement' => $settlement
+            ]);
+
+            $filename = $settlement->settlement_number . '_Final_Settlement.pdf';
+
+            return $pdf->download($filename);
+        } catch (\Exception $e) {
+            Log::error('Error generating settlement PDF: ' . $e->getMessage());
+            return response()->json(['error' => 'Failed to generate PDF: ' . $e->getMessage()], 500);
         }
     }
 }

@@ -28,7 +28,9 @@ class SettlementCalculationService
         $settlementType = $this->determineSettlementType($actualMoveOutDate, $leaseEndDate);
         
         // Get contract financial details
-        $monthlyRent = (float) $contract->rent_amount;
+        // IMPORTANT: rent_amount is YEARLY rent, not monthly
+        $yearlyRent = (float) $contract->rent_amount;
+        $monthlyRent = $yearlyRent / 12;
         $totalContractRent = $this->calculateTotalContractRent($contract);
         $securityDeposit = (float) ($contract->security_deposit ?? 0);
         
@@ -41,7 +43,9 @@ class SettlementCalculationService
         // Initialize result array
         $result = [
             'settlement_type' => $settlementType,
+            'actual_move_out_date' => $actualMoveOutDate->format('Y-m-d'),
             'monthly_rent' => $monthlyRent,
+            'yearly_rent' => $yearlyRent,
             'total_contract_rent' => $totalContractRent,
             'rent_paid' => $rentPaid,
             'security_deposit_held' => $securityDeposit,
@@ -55,7 +59,7 @@ class SettlementCalculationService
                     $leaseStartDate,
                     $leaseEndDate,
                     $actualMoveOutDate,
-                    $monthlyRent,
+                    $yearlyRent,
                     $rentPaid,
                     $additionalData
                 ));
@@ -66,7 +70,7 @@ class SettlementCalculationService
                     $leaseStartDate,
                     $leaseEndDate,
                     $actualMoveOutDate,
-                    $monthlyRent,
+                    $yearlyRent,
                     $rentPaid,
                     $additionalData
                 ));
@@ -77,7 +81,7 @@ class SettlementCalculationService
                 $result = array_merge($result, $this->calculateNormalExit(
                     $leaseStartDate,
                     $leaseEndDate,
-                    $monthlyRent,
+                    $yearlyRent,
                     $rentPaid
                 ));
                 break;
@@ -112,11 +116,12 @@ class SettlementCalculationService
     {
         $startDate = Carbon::parse($contract->start_date);
         $endDate = Carbon::parse($contract->end_date);
-        $monthlyRent = (float) $contract->rent_amount;
+        $yearlyRent = (float) $contract->rent_amount; // rent_amount is yearly rent
         
-        $months = $startDate->diffInMonths($endDate);
+        $days = $startDate->diffInDays($endDate);
+        $dailyRent = $yearlyRent / 365;
         
-        return $monthlyRent * $months;
+        return $dailyRent * $days;
     }
 
     /**
@@ -155,21 +160,20 @@ class SettlementCalculationService
     }
 
     /**
-     * Calculate daily rent (using 30-day month convention for UAE/GCC)
+     * Calculate daily rent (using yearly rent / 365 days)
      */
-    private function calculateDailyRent(float $monthlyRent): float
+    private function calculateDailyRent(float $yearlyRent): float
     {
-        $annualRent = $monthlyRent * 12;
-        return $annualRent / 365;
+        return $yearlyRent / 365;
     }
 
     /**
-     * Calculate pro-rated rent for partial month
+     * Calculate pro-rated rent for partial period
      */
-    private function calculateProratedRent(Carbon $startDate, Carbon $endDate, float $monthlyRent): float
+    private function calculateProratedRent(Carbon $startDate, Carbon $endDate, float $yearlyRent): float
     {
         $days = $this->calculateInclusiveDays($startDate, $endDate);
-        $dailyRent = $this->calculateDailyRent($monthlyRent);
+        $dailyRent = $this->calculateDailyRent($yearlyRent);
 
         return round($dailyRent * $days, 2);
     }
@@ -181,7 +185,7 @@ class SettlementCalculationService
         Carbon $leaseStart,
         Carbon $leaseEnd,
         Carbon $actualMoveOut,
-        float $monthlyRent,
+        float $yearlyRent,
         float $rentPaid,
         array $additionalData
     ): array {
@@ -189,15 +193,16 @@ class SettlementCalculationService
         $daysEarly = $this->calculateDaysBetween($actualMoveOut, $leaseEnd);
         
         // Calculate rent due up to move-out date
-        $grossRentDue = $this->calculateProratedRent($leaseStart, $actualMoveOut, $monthlyRent);
+        $grossRentDue = $this->calculateProratedRent($leaseStart, $actualMoveOut, $yearlyRent);
         
         // Calculate prepaid rent (rent paid beyond move-out date)
         $prepaidRent = max(0, $rentPaid - $grossRentDue);
         $rentDue = max(0, $grossRentDue - $rentPaid);
         
-        // Calculate early termination penalty (in months of rent)
-        $penaltyMonths = (int) ($additionalData['early_termination_months'] ?? 1);
-        $earlyTerminationPenalty = $monthlyRent * $penaltyMonths;
+        // Get manually entered early termination penalty (if any)
+        // No automatic calculation - must be manually entered
+        $earlyTerminationPenalty = (float) ($additionalData['early_termination_penalty'] ?? 0);
+        $penaltyMonths = (int) ($additionalData['early_termination_months'] ?? 0);
         
         return [
             'days_early' => $daysEarly,
@@ -219,7 +224,7 @@ class SettlementCalculationService
         Carbon $leaseStart,
         Carbon $leaseEnd,
         Carbon $actualMoveOut,
-        float $monthlyRent,
+        float $yearlyRent,
         float $rentPaid,
         array $additionalData
     ): array {
@@ -227,11 +232,11 @@ class SettlementCalculationService
         $daysOverstay = $this->calculateDaysBetween($leaseEnd, $actualMoveOut);
         
         // Rent due is the full contract rent (up to lease end)
-        $grossRentDue = $this->calculateProratedRent($leaseStart, $leaseEnd, $monthlyRent);
+        $grossRentDue = $this->calculateProratedRent($leaseStart, $leaseEnd, $yearlyRent);
         $rentDue = max(0, $grossRentDue - $rentPaid);
         
         // Calculate overstay daily rate (default to 1.5x normal rate)
-        $normalDailyRate = $this->calculateDailyRent($monthlyRent);
+        $normalDailyRate = $this->calculateDailyRent($yearlyRent);
         $overstayDailyRate = $additionalData['overstay_daily_rate'] 
             ?? ($normalDailyRate * 1.5);
         
@@ -257,11 +262,11 @@ class SettlementCalculationService
     private function calculateNormalExit(
         Carbon $leaseStart,
         Carbon $leaseEnd,
-        float $monthlyRent,
+        float $yearlyRent,
         float $rentPaid
     ): array {
         // Rent due is the full contract rent
-        $grossRentDue = $this->calculateProratedRent($leaseStart, $leaseEnd, $monthlyRent);
+        $grossRentDue = $this->calculateProratedRent($leaseStart, $leaseEnd, $yearlyRent);
         
         // Calculate prepaid rent if any
         $prepaidRent = max(0, $rentPaid - $grossRentDue);
@@ -309,6 +314,16 @@ class SettlementCalculationService
 
     /**
      * Calculate final balance and determine refund/balance due
+     * 
+     * Correct Logic:
+     * 1. Daily Rent = Yearly Rent / 365 days
+     * 2. Rent for Occupied Period = (Move-Out Date - Lease Start Date) × Daily Rent
+     * 3. Compare Rent Paid with Rent for Occupied Period:
+     *    - If Paid >= Required: Clear (no rent due)
+     *    - If Paid < Required: Remaining Amount = Required - Paid
+     * 4. Keep Early Termination Penalty separate
+     * 5. Keep Security Deposit Deductions separate
+     * 6. Keep Other Charges separate
      */
     private function calculateFinalBalance(array $result): array
     {
@@ -319,40 +334,78 @@ class SettlementCalculationService
             $result['inspection_deductions'] +
             $result['other_deductions'];
         
-        // Calculate total charges (what tenant owes)
-        $unpaidRent = $result['rent_due'];
-        
-        $totalCharges = 
-            $unpaidRent +
-            $result['early_termination_penalty'] +
-            $result['overstay_charges'] +
+        // Calculate total other charges (utilities, penalties, etc.)
+        $totalOtherCharges = 
             $result['utility_charges'] +
             $result['maintenance_charges'] +
             $result['bounced_cheque_penalties'] +
             $result['late_payment_penalties'] +
             $result['other_charges'];
         
-        // Calculate total credits (what we owe tenant)
-        $totalCredits = 
-            $result['prepaid_rent'] +
-            $result['security_deposit_held'];
+        // Get monthly rent and calculate yearly rent
+        $yearlyRent = $result['yearly_rent'];
+        $monthlyRent = $result['monthly_rent'];
         
-        // Deduct charges from security deposit first
+        // Calculate daily rent from yearly rent
+        $dailyRent = $yearlyRent / 365;
+        
+        // Calculate days occupied (from lease start to move-out)
+        $daysOccupied = $result['days_occupied'];
+        
+        // Calculate rent required for the occupied period
+        $rentForOccupiedPeriod = $dailyRent * $daysOccupied;
+        
+        // Get actual rent paid by tenant
+        $rentPaid = $result['rent_paid'];
+        
+        // Compare paid vs required
+        if ($rentPaid >= $rentForOccupiedPeriod) {
+            // Tenant paid enough for the period they occupied
+            $rentDue = 0;
+            $prepaidRent = $rentPaid - $rentForOccupiedPeriod;
+        } else {
+            // Tenant didn't pay enough for the period they occupied
+            $rentDue = $rentForOccupiedPeriod - $rentPaid;
+            $prepaidRent = 0;
+        }
+        
+        // Get manual early termination penalty (completely separate)
+        $earlyTerminationPenalty = (float) ($result['early_termination_penalty'] ?? 0);
+        
+        // Calculate overstay charges if applicable (separate)
+        $overstayCharges = 0;
+        if ($result['settlement_type'] === 'OVERSTAY') {
+            $overstayCharges = $result['overstay_charges'];
+        }
+        
+        // Update results
+        $result['rent_due'] = round($rentDue, 2);
+        $result['prepaid_rent'] = round($prepaidRent, 2);
+        $result['daily_rent'] = round($dailyRent, 2);
+        $result['rent_for_occupied_period'] = round($rentForOccupiedPeriod, 2);
+        
+        // Calculate total charges: Rent Due + Manual Penalty + Overstay + Other Charges
+        // All components are separate and clearly itemized
+        $totalCharges = $rentDue + $earlyTerminationPenalty + $overstayCharges + $totalOtherCharges;
+        
+        // Calculate total credits (prepaid rent + security deposit)
+        $totalCredits = $prepaidRent + $result['security_deposit_held'];
+        
+        // Apply deductions to security deposit first
         $remainingDeposit = $result['security_deposit_held'] - $totalDeductions;
         
-        // Then apply remaining deposit to outstanding charges
-        $chargesAfterDeposit = $totalCharges - max(0, $remainingDeposit);
-        
-        // Calculate net amount
-        // Positive = tenant owes us
-        // Negative = we owe tenant (refund)
-        $netAmount = $chargesAfterDeposit - $result['prepaid_rent'];
+        // Calculate net settlement amount
+        // Net = Total Charges - (Prepaid Rent + Remaining Deposit after deductions)
+        $netAmount = $totalCharges - ($prepaidRent + max(0, $remainingDeposit));
         
         // Calculate security deposit refund
-        $securityDepositRefund = max(0, $remainingDeposit - $totalCharges);
-        if ($result['prepaid_rent'] > 0 && $netAmount < 0) {
-            // If there's prepaid rent and net is negative, add to refund
-            $securityDepositRefund += abs($netAmount);
+        if ($netAmount < 0) {
+            // We owe tenant a refund
+            $securityDepositRefund = abs($netAmount);
+        } else {
+            // Tenant owes us or balanced
+            // Refund = Remaining deposit after deductions - (Penalty + Other Charges)
+            $securityDepositRefund = max(0, $remainingDeposit - ($earlyTerminationPenalty + $overstayCharges + $totalOtherCharges));
         }
         
         // Determine payment status
@@ -364,6 +417,7 @@ class SettlementCalculationService
             $paymentStatus = 'BALANCE_DUE';
         }
         
+        // Store final results
         $result['total_deductions'] = round($totalDeductions, 2);
         $result['total_charges'] = round($totalCharges, 2);
         $result['total_credits'] = round($totalCredits, 2);
@@ -390,6 +444,7 @@ class SettlementCalculationService
             'unit_number' => $contract->unit->unit_number ?? null,
             'lease_start_date' => $contract->start_date,
             'lease_end_date' => $contract->end_date,
+            'actual_move_out_date' => $calculationResult['actual_move_out_date'] ?? null,
             'created_by' => $userId,
             'status' => 'CALCULATED',
         ];

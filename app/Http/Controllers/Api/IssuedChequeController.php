@@ -555,8 +555,19 @@ class IssuedChequeController extends Controller
                         \Log::warning('🔍 Chart of Accounts not found - creating payable without accounting integration for issued cheque clearance');
                         // Create PAYABLE without accounting integration
                         $metadata = $cheque->metadata ?? [];
-                        $paymentCategory = $metadata['payment_for'] ?? $cheque->payment_for ?? 'GENERAL';
+                        // Get payment_for from cheque model first, then fallback to metadata
+                        $paymentCategory = $cheque->payment_for ?? $metadata['payment_for'] ?? 'GENERAL';
                         $vendorName = $cheque->pay_to ?? $metadata['vendor_name'] ?? 'Unknown';
+                        
+                        // Debug logging
+                        \Log::info('🔍 Creating payable from issued cheque', [
+                            'cheque_id' => $cheque->id,
+                            'cheque_number' => $cheque->cheque_number,
+                            'cheque_payment_for' => $cheque->payment_for,
+                            'metadata' => $metadata,
+                            'payment_category_raw' => $paymentCategory,
+                            'payment_category_mapped' => $this->mapPaymentForEnum($paymentCategory)
+                        ]);
                         
                         // Try to find contractor contact
                         $contact = \App\Models\Contact::where('name', $vendorName)->first();
@@ -654,8 +665,19 @@ class IssuedChequeController extends Controller
                         // Even if AccountService is used, we prefer the new Payable model here.
                         
                          $metadata = $cheque->metadata ?? [];
-                        $paymentCategory = $metadata['payment_for'] ?? $cheque->payment_for ?? 'GENERAL';
+                        // Get payment_for from cheque model first, then fallback to metadata
+                        $paymentCategory = $cheque->payment_for ?? $metadata['payment_for'] ?? 'GENERAL';
                         $vendorName = $cheque->pay_to ?? $metadata['vendor_name'] ?? 'Unknown';
+                        
+                        // Debug logging
+                        \Log::info('🔍 Creating payable from issued cheque (with Chart of Accounts)', [
+                            'cheque_id' => $cheque->id,
+                            'cheque_number' => $cheque->cheque_number,
+                            'cheque_payment_for' => $cheque->payment_for,
+                            'metadata' => $metadata,
+                            'payment_category_raw' => $paymentCategory,
+                            'payment_category_mapped' => $this->mapPaymentForEnum($paymentCategory)
+                        ]);
                         
                         $contact = \App\Models\Contact::where('name', $vendorName)->first();
                         $contractorId = $contact ? $contact->id : null;
@@ -818,6 +840,31 @@ class IssuedChequeController extends Controller
      */
     private function mapPaymentForEnum(string $category): string
     {
+        // Check if it's already in enum format (e.g., REFUND_TO_CUSTOMER)
+        $validEnums = [
+            'GENERAL',
+            'BUILDING_EXPENSES',
+            'OFFICE_EXPENSES',
+            'ADVANCE_PAYMENT',
+            'BANK_DEPOSIT',
+            'OWNER_PAYMENTS',
+            'PETTY_CASH_FEEDING',
+            'REFUND_TO_CUSTOMER',
+            'DEBT_NOTE_ADJUSTMENT',
+            'ADJUSTMENT',
+            'SUPPLIER_PAYMENTS',
+            'CASH_FEEDING',
+            'CASH_TRANSFER',
+        ];
+        
+        // If already in valid enum format, return as-is
+        if (in_array($category, $validEnums)) {
+            return $category;
+        }
+        
+        // Normalize the category to title case for consistent mapping
+        $normalizedCategory = ucwords(strtolower($category));
+        
         $map = [
             'General' => 'GENERAL',
             'Building Expenses' => 'BUILDING_EXPENSES',
@@ -826,7 +873,7 @@ class IssuedChequeController extends Controller
             'Bank Deposit' => 'BANK_DEPOSIT',
             'Owner Payments' => 'OWNER_PAYMENTS',
             'Petty Cash Feeding' => 'PETTY_CASH_FEEDING',
-            'Refund to Customer' => 'REFUND_TO_CUSTOMER',
+            'Refund To Customer' => 'REFUND_TO_CUSTOMER',
             'Debt Note Adjustment' => 'DEBT_NOTE_ADJUSTMENT',
             'Adjustment' => 'ADJUSTMENT',
             'Supplier Payments' => 'SUPPLIER_PAYMENTS',
@@ -834,7 +881,7 @@ class IssuedChequeController extends Controller
             'Cash Transfer' => 'CASH_TRANSFER',
         ];
         
-        return $map[$category] ?? 'GENERAL'; // Default fallback
+        return $map[$normalizedCategory] ?? 'GENERAL'; // Default fallback
     }
 
     /**

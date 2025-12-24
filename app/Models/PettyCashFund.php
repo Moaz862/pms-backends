@@ -13,8 +13,13 @@ class PettyCashFund extends Model
 
     protected $fillable = [
         'fund_name',
+        'custodian_id',
+        'gl_account_id',
+        'fund_code',
+        'location',
         'current_balance',
         'initial_amount',
+        'max_limit',
         'status',
         'created_by',
         'updated_by',
@@ -23,7 +28,24 @@ class PettyCashFund extends Model
     protected $casts = [
         'current_balance' => 'decimal:2',
         'initial_amount' => 'decimal:2',
+        'max_limit' => 'decimal:2',
     ];
+
+    /**
+     * Get the custodian (employee) who manages this fund
+     */
+    public function custodian(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'custodian_id');
+    }
+
+    /**
+     * Get the GL account linked to this fund
+     */
+    public function glAccount(): BelongsTo
+    {
+        return $this->belongsTo(ChartOfAccount::class, 'gl_account_id');
+    }
 
     /**
      * Get the expenses for this fund

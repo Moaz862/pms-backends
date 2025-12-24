@@ -16,6 +16,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Validator;
 use App\Models\FinanceAuditLog;
 
@@ -143,38 +144,50 @@ class AccountingController extends Controller
                 'branch_distribution' => $accounts->groupBy('branch_id')->map(fn($g) => $g->count())->toArray()
             ]);
 
-            // Calculate actual balances from journal entries
-            $controller = $this; // Store reference for closure
-            $accounts = $accounts->map(function($account) use ($controller) {
-                try {
-                    // Check if journal entries table exists
-                    if (!DB::getSchemaBuilder()->hasTable('journal_entry_lines') || 
-                        !DB::getSchemaBuilder()->hasTable('journal_entries')) {
-                        // Tables don't exist, return account with current balance
-                        return $account;
-                    }
+            // OPTIMIZED: Calculate all balances in a single query
+            try {
+                // Check if journal entries table exists
+                if (DB::getSchemaBuilder()->hasTable('journal_entry_lines') && 
+                    DB::getSchemaBuilder()->hasTable('journal_entries')) {
                     
-                    // Calculate balance from journal entry lines (only POSTED entries)
-                    $query = DB::table('journal_entry_lines')
+                    // Single query to get all account balances at once
+                    $balances = DB::table('journal_entry_lines')
                         ->join('journal_entries', 'journal_entry_lines.journal_entry_id', '=', 'journal_entries.id')
-                        ->where('journal_entry_lines.account_id', $account->id)
-                        ->where('journal_entries.is_posted', true);
+                        ->where('journal_entries.is_posted', true)
+                        ->select('journal_entry_lines.account_id')
+                        ->selectRaw('COALESCE(SUM(journal_entry_lines.debit_amount) - SUM(journal_entry_lines.credit_amount), 0) as balance')
+                        ->groupBy('journal_entry_lines.account_id')
+                        ->pluck('balance', 'account_id');
                     
-                    $balance = $query->selectRaw('COALESCE(SUM(journal_entry_lines.debit_amount) - SUM(journal_entry_lines.credit_amount), 0) as balance')
-                        ->value('balance') ?? 0;
+                    // Build a map of account_id => all children IDs (recursive)
+                    $accountHierarchy = $this->buildAccountHierarchy($accounts);
                     
-                    // Add child account balances
-                    $childBalance = $controller->calculateChildBalance($account->id);
-                    $totalBalance = floatval($balance) + floatval($childBalance);
+                    // Apply balances to accounts
+                    $accounts = $accounts->map(function($account) use ($balances, $accountHierarchy) {
+                        // Get account's own balance
+                        $ownBalance = floatval($balances->get($account->id, 0));
+                        
+                        // Get all descendant balances
+                        $descendantBalance = 0;
+                        if (isset($accountHierarchy[$account->id])) {
+                            foreach ($accountHierarchy[$account->id] as $descendantId) {
+                                $descendantBalance += floatval($balances->get($descendantId, 0));
+                            }
+                        }
+                        
+                        $account->balance = $ownBalance + $descendantBalance;
+                        return $account;
+                    });
                     
-                    $account->balance = $totalBalance;
-                } catch (\Exception $e) {
-                    // If calculation fails, use existing balance
-                    Log::warning('Failed to calculate balance for account ' . $account->id . ': ' . $e->getMessage());
+                    Log::info('ChartOfAccounts balances calculated', [
+                        'accounts_with_balance' => $balances->count(),
+                        'total_accounts' => $accounts->count()
+                    ]);
                 }
-                
-                return $account;
-            });
+            } catch (\Exception $e) {
+                // If balance calculation fails, use existing balances
+                Log::warning('Failed to calculate balances: ' . $e->getMessage());
+            }
 
             return response()->json([
                 'success' => true,
@@ -410,29 +423,49 @@ class AccountingController extends Controller
             // Apply branch filtering
             $this->applyBranchFilter($query, $request, $user);
 
-            // Apply owner filtering for Owner users
+            // OPTIMIZED: Apply owner filtering for Owner users
             if ($user && $user instanceof \App\Models\User) {
                 if (!$user->relationLoaded('userRole')) {
                     $user->load('userRole');
                 }
                 if ($user->hasRole('owner') && $user->contact_id) {
-                    // Filter by FinancialVouchers that are linked to owner's properties
-                    // Use left join to include entries without vouchers (manual entries)
-                    $query->leftJoin('financial_vouchers', function($join) {
-                        $join->on('journal_entries.id', '=', 'financial_vouchers.journal_entry_id')
-                             ->orOn(function($q) {
-                                 $q->where('journal_entries.source_type', '=', 'VOUCHER')
-                                   ->whereColumn('journal_entries.source_id', 'financial_vouchers.id');
-                             });
-                    })
-                    ->leftJoin('contracts', 'financial_vouchers.contract_id', '=', 'contracts.id')
-                    ->leftJoin('properties', 'contracts.property_id', '=', 'properties.id')
-                    ->where(function($q) use ($user) {
-                        $q->where('properties.owner_id', $user->contact_id)
-                          ->orWhereNull('properties.id'); // Include entries without property linkage
-                    })
-                    ->select('journal_entries.*')
-                    ->distinct();
+                    // OPTIMIZATION: Pre-fetch owner's contract IDs (cacheable, indexed query)
+                    $cacheKey = "owner_contracts:{$user->contact_id}";
+                    $ownerContractIds = Cache::remember($cacheKey, 3600, function() use ($user) {
+                        return DB::table('contracts')
+                            ->join('properties', 'contracts.property_id', '=', 'properties.id')
+                            ->where('properties.owner_id', $user->contact_id)
+                            ->pluck('contracts.id')
+                            ->toArray();
+                    });
+                    
+                    Log::info('JournalEntries - Owner filter applied', [
+                        'user_id' => $user->id,
+                        'contact_id' => $user->contact_id,
+                        'contract_count' => count($ownerContractIds)
+                    ]);
+                    
+                    // OPTIMIZATION: Use simple WHERE IN instead of LEFT JOINs
+                    if (!empty($ownerContractIds)) {
+                        $query->where(function($q) use ($ownerContractIds) {
+                            // Include entries linked to owner's contracts via financial vouchers
+                            $q->whereIn('source_id', function($subQuery) use ($ownerContractIds) {
+                                $subQuery->select('id')
+                                    ->from('financial_vouchers')
+                                    ->whereIn('contract_id', $ownerContractIds);
+                            })
+                            // Or manual entries (no source_id)
+                            ->orWhereNull('source_id')
+                            // Or entries not linked to contracts
+                            ->orWhere('source_type', '!=', 'VOUCHER');
+                        });
+                    } else {
+                        // Owner has no contracts, show only manual entries
+                        $query->where(function($q) {
+                            $q->whereNull('source_id')
+                              ->orWhere('source_type', '!=', 'VOUCHER');
+                        });
+                    }
                 }
             }
 
@@ -455,7 +488,8 @@ class AccountingController extends Controller
                 $query->where('source_type', $request->source_type);
             }
 
-            $entries = $query->orderBy('entry_date', 'desc')->paginate(20);
+            $entries = $query->orderBy('entry_date', 'desc')
+                            ->paginate($request->get('per_page', 20));
 
             return response()->json([
                 'success' => true,
@@ -463,6 +497,10 @@ class AccountingController extends Controller
             ]);
 
         } catch (\Exception $e) {
+            Log::error('JournalEntries - Error', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to fetch journal entries',
@@ -481,51 +519,60 @@ class AccountingController extends Controller
             $query = FinancialVoucher::receipts()->with([
                 'journalEntry', 
                 'branch',
+                'contact',
                 'contract' => function($q) {
-                    $q->select('id', 'contract_id', 'reference', 'status', 'start_date', 'end_date', 'terminated_at', 'property_owner', 'property_id')
+                    $q->select('id', 'contract_id', 'reference', 'status', 'start_date', 'end_date', 'rent_amount', 'tenant_contact', 'tenant_email', 'terminated_at', 'property_owner', 'property_id')
                       ->with(['property' => function($propertyQuery) {
                           $propertyQuery->select('id', 'name', 'owner_id');
                       }]);
                 },
-                'cheque' => function($q) {
-                    $q->select('id', 'account_number', 'bank_name', 'cheque_number', 'amount', 'partial_paid_amount', 'replacement_status');
-                }
+                'cheque',
+                'createdBy'
             ]);
 
             // Apply branch filtering
             $this->applyBranchFilter($query, $request, $user);
 
-            // Apply owner filtering for Owner users
+            // OPTIMIZED: Apply owner filtering for Owner users
             if ($user && $user instanceof \App\Models\User) {
                 if (!$user->relationLoaded('userRole')) {
                     $user->load('userRole');
                 }
                 if ($user->hasRole('owner') && $user->contact_id) {
-                    Log::info('ReceiptVouchers - Applying owner filter', [
-                        'user_id' => $user->id,
-                        'contact_id' => $user->contact_id
-                    ]);
-                    
-                    // Only include vouchers that have a contract linked to owner's properties
-                    // Exclude vouchers without contracts (they're not property-related)
-                    $query->whereHas('contract.property', function($q) use ($user) {
-                        $q->where('owner_id', $user->contact_id);
+                    // OPTIMIZATION: Pre-fetch owner's property IDs (cacheable)
+                    $cacheKey = "owner_properties:{$user->contact_id}";
+                    $ownerPropertyIds = Cache::remember($cacheKey, 3600, function() use ($user) {
+                        return DB::table('properties')
+                            ->where('owner_id', $user->contact_id)
+                            ->pluck('id')
+                            ->toArray();
                     });
                     
-                    // Log the SQL query for debugging
-                    Log::info('ReceiptVouchers - Query SQL', [
-                        'sql' => $query->toSql(),
-                        'bindings' => $query->getBindings()
+                    Log::info('ReceiptVouchers - Owner filter applied', [
+                        'user_id' => $user->id,
+                        'contact_id' => $user->contact_id,
+                        'property_count' => count($ownerPropertyIds)
                     ]);
+                    
+                    // OPTIMIZATION: Use LEFT JOIN to include receipts without contracts (edge case)
+                    if (!empty($ownerPropertyIds)) {
+                        $query->leftJoin('contracts', 'financial_vouchers.contract_id', '=', 'contracts.id')
+                              ->where(function($q) use ($ownerPropertyIds) {
+                                  $q->whereIn('contracts.property_id', $ownerPropertyIds)
+                                    ->orWhereNull('financial_vouchers.contract_id');  // Include non-contract receipts
+                              })
+                              ->select('financial_vouchers.*');  // Avoid duplicate columns
+                    } else {
+                        // Owner has no properties, but still show non-contract receipts
+                        $query->whereNull('contract_id');
+                    }
                 } else {
-                    Log::info('ReceiptVouchers - No owner filter (user is not owner or no contact_id)', [
+                    Log::info('ReceiptVouchers - No owner filter', [
                         'user_id' => $user->id,
                         'is_owner' => $user->hasRole('owner'),
                         'has_contact_id' => !empty($user->contact_id)
                     ]);
                 }
-            } else {
-                Log::info('ReceiptVouchers - No user authenticated');
             }
 
             // Filter by date range
@@ -538,6 +585,21 @@ class AccountingController extends Controller
                 $query->where('status', $request->status);
             }
 
+            // Filter by contract_id
+            if ($request->has('contract_id')) {
+                $query->where('contract_id', $request->contract_id);
+            }
+
+            // Filter by contact_id
+            if ($request->has('contact_id')) {
+                $query->where('contact_id', $request->contact_id);
+            }
+
+            // Filter by receipt_source_type
+            if ($request->has('receipt_source_type')) {
+                $query->where('receipt_source_type', $request->receipt_source_type);
+            }
+
             // Search by tenant or property
             if ($request->has('search')) {
                 $search = $request->search;
@@ -548,7 +610,8 @@ class AccountingController extends Controller
                 });
             }
 
-            $vouchers = $query->orderBy('voucher_date', 'desc')->paginate($request->get('per_page', 20));
+            $vouchers = $query->orderBy('voucher_date', 'desc')
+                             ->paginate($request->get('per_page', 20));
             
             Log::info('ReceiptVouchers - Results', [
                 'total_count' => $vouchers->total(),
@@ -595,37 +658,46 @@ class AccountingController extends Controller
             // Apply branch filtering
             $this->applyBranchFilter($query, $request, $user);
 
-            // Apply owner filtering for Owner users
+            // OPTIMIZED: Apply owner filtering for Owner users
             if ($user && $user instanceof \App\Models\User) {
                 if (!$user->relationLoaded('userRole')) {
                     $user->load('userRole');
                 }
                 if ($user->hasRole('owner') && $user->contact_id) {
-                    Log::info('PaymentVouchers - Applying owner filter', [
-                        'user_id' => $user->id,
-                        'contact_id' => $user->contact_id
-                    ]);
-                    
-                    // Only include payment vouchers that have a contract linked to owner's properties
-                    // Exclude payments without contracts (they're general expenses not tied to properties)
-                    $query->whereHas('contract.property', function($propertyQuery) use ($user) {
-                        $propertyQuery->where('owner_id', $user->contact_id);
+                    // OPTIMIZATION: Pre-fetch owner's property IDs (cacheable, reuses cache from receipts)
+                    $cacheKey = "owner_properties:{$user->contact_id}";
+                    $ownerPropertyIds = Cache::remember($cacheKey, 3600, function() use ($user) {
+                        return DB::table('properties')
+                            ->where('owner_id', $user->contact_id)
+                            ->pluck('id')
+                            ->toArray();
                     });
                     
-                    // Log the SQL query for debugging
-                    Log::info('PaymentVouchers - Query SQL', [
-                        'sql' => $query->toSql(),
-                        'bindings' => $query->getBindings()
+                    Log::info('PaymentVouchers - Owner filter applied', [
+                        'user_id' => $user->id,
+                        'contact_id' => $user->contact_id,
+                        'property_count' => count($ownerPropertyIds)
                     ]);
+                    
+                    // OPTIMIZATION: Use LEFT JOIN to include vouchers without contracts
+                    if (!empty($ownerPropertyIds)) {
+                        $query->leftJoin('contracts', 'financial_vouchers.contract_id', '=', 'contracts.id')
+                              ->where(function($q) use ($ownerPropertyIds) {
+                                  $q->whereIn('contracts.property_id', $ownerPropertyIds)
+                                    ->orWhereNull('financial_vouchers.contract_id');  // Include non-contract payments
+                              })
+                              ->select('financial_vouchers.*');  // Avoid duplicate columns
+                    } else {
+                        // Owner has no properties, but still show non-contract payments
+                        $query->whereNull('contract_id');
+                    }
                 } else {
-                    Log::info('PaymentVouchers - No owner filter (user is not owner or no contact_id)', [
+                    Log::info('PaymentVouchers - No owner filter', [
                         'user_id' => $user->id,
                         'is_owner' => $user->hasRole('owner'),
                         'has_contact_id' => !empty($user->contact_id)
                     ]);
                 }
-            } else {
-                Log::info('PaymentVouchers - No user authenticated');
             }
 
             // Filter by date range
@@ -653,7 +725,8 @@ class AccountingController extends Controller
                 });
             }
 
-            $vouchers = $query->orderBy('voucher_date', 'desc')->paginate($request->get('per_page', 20));
+            $vouchers = $query->orderBy('voucher_date', 'desc')
+                             ->paginate($request->get('per_page', 20));
             
             Log::info('PaymentVouchers - Results', [
                 'total_count' => $vouchers->total(),
@@ -843,6 +916,52 @@ class AccountingController extends Controller
     /**
      * Recursively calculate child account balances
      */
+    /**
+     * Build account hierarchy map (optimized - non-recursive)
+     * Returns array: [parent_id => [child_id, grandchild_id, ...]]
+     */
+    private function buildAccountHierarchy($accounts): array
+    {
+        $hierarchy = [];
+        $directChildren = [];
+        
+        // First, build direct parent-child relationships
+        foreach ($accounts as $account) {
+            if ($account->parent_account_id) {
+                if (!isset($directChildren[$account->parent_account_id])) {
+                    $directChildren[$account->parent_account_id] = [];
+                }
+                $directChildren[$account->parent_account_id][] = $account->id;
+            }
+        }
+        
+        // Now build complete descendant lists (includes children, grandchildren, etc.)
+        foreach ($accounts as $account) {
+            $hierarchy[$account->id] = $this->getAllDescendants($account->id, $directChildren);
+        }
+        
+        return $hierarchy;
+    }
+    
+    /**
+     * Get all descendants of an account (recursive helper)
+     */
+    private function getAllDescendants(int $accountId, array $directChildren): array
+    {
+        $descendants = [];
+        
+        if (isset($directChildren[$accountId])) {
+            foreach ($directChildren[$accountId] as $childId) {
+                $descendants[] = $childId;
+                // Add grandchildren recursively
+                $grandchildren = $this->getAllDescendants($childId, $directChildren);
+                $descendants = array_merge($descendants, $grandchildren);
+            }
+        }
+        
+        return $descendants;
+    }
+
     private function calculateChildBalance(int $parentId): float
     {
         try {
@@ -1003,6 +1122,17 @@ class AccountingController extends Controller
                 'trace' => $e->getTraceAsString(),
                 'data' => $request->all()
             ]);
+
+            // Check if it's a duplicate entry error
+            if (strpos($e->getMessage(), 'Duplicate entry') !== false && 
+                strpos($e->getMessage(), 'unique_contract_fee_voucher') !== false) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This receipt already exists for the selected contract and fee item.',
+                    'error_type' => 'duplicate_entry',
+                    'error' => $e->getMessage()
+                ], 422); // 422 Unprocessable Entity for validation/duplicate errors
+            }
 
             return response()->json([
                 'success' => false,
@@ -1746,6 +1876,126 @@ class AccountingController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to link receipt to contract',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Delete receipt voucher
+     * Note: Only deletes DRAFT or PENDING vouchers. POSTED vouchers should be reversed instead.
+     */
+    public function deleteReceiptVoucher($id): JsonResponse
+    {
+        try {
+            DB::beginTransaction();
+            
+            $voucher = FinancialVoucher::findOrFail($id);
+            
+            // Security check: only allow deleting DRAFT, PENDING, or REVERSED vouchers
+            if ($voucher->status === 'POSTED') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Cannot delete posted vouchers. Please reverse the voucher first or contact administrator.'
+                ], 422);
+            }
+            
+            // Log the deletion for audit purposes
+            FinanceAuditLog::create([
+                'transaction_type' => 'RECEIPT',
+                'transaction_id' => $voucher->id,
+                'action' => 'DELETE',
+                'user_id' => auth()->id(),
+                'user_name' => auth()->user() ? auth()->user()->name : 'System',
+                'user_role' => auth()->user() ? auth()->user()->role : 'User',
+                'details' => $voucher->toArray(),
+                'amount' => $voucher->amount,
+                'ip_address' => request()->ip()
+            ]);
+            
+            // Delete the voucher
+            $voucher->delete();
+            
+            DB::commit();
+            
+            return response()->json([
+                'success' => true,
+                'message' => 'Receipt voucher deleted successfully'
+            ]);
+            
+        } catch (\Exception $e) {
+            DB::rollBack();
+            Log::error('Failed to delete receipt voucher', [
+                'voucher_id' => $id,
+                'error' => $e->getMessage()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to delete receipt voucher',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Reverse posted receipt voucher
+     * Creates a reversal journal entry and marks voucher as REVERSED
+     */
+    public function reverseReceiptVoucher($id): JsonResponse
+    {
+        try {
+            DB::beginTransaction();
+            
+            $voucher = FinancialVoucher::findOrFail($id);
+            
+            // Can only reverse POSTED vouchers
+            if ($voucher->status !== 'POSTED') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Only posted vouchers can be reversed'
+                ], 422);
+            }
+            
+            // Reverse the voucher and its journal entry
+            if ($voucher->journalEntry) {
+                $voucher->journalEntry->reverse();
+            }
+            $voucher->reverse();
+            
+            // Log the reversal for audit purposes
+            FinanceAuditLog::create([
+                'transaction_type' => 'RECEIPT',
+                'transaction_id' => $voucher->id,
+                'action' => 'REVERSE',
+                'user_id' => auth()->id(),
+                'user_name' => auth()->user() ? auth()->user()->name : 'System',
+                'user_role' => auth()->user() ? auth()->user()->role : 'User',
+                'details' => $voucher->toArray(),
+                'amount' => $voucher->amount,
+                'ip_address' => request()->ip()
+            ]);
+            
+            DB::commit();
+            
+            $voucher->load('journalEntry');
+            
+            return response()->json([
+                'success' => true,
+                'message' => 'Receipt voucher reversed successfully',
+                'data' => $voucher
+            ]);
+            
+        } catch (\Exception $e) {
+            DB::rollBack();
+            Log::error('Failed to reverse receipt voucher', [
+                'voucher_id' => $id,
+                'error' => $e->getMessage()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to reverse receipt voucher',
                 'error' => $e->getMessage()
             ], 500);
         }

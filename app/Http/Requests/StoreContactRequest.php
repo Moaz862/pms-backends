@@ -23,7 +23,9 @@ class StoreContactRequest extends FormRequest
     {
         return [
             'name' => 'required|string|max:255',
+            'company_name' => 'nullable|string|max:255',
             'email' => 'required|email|unique:contacts,email',
+            'company_email' => 'nullable|email|max:255',
             'phone' => 'required|string|max:20',
             'secondary_phone' => 'nullable|string|max:20',
             'type' => 'nullable|string|max:50',
@@ -43,10 +45,16 @@ class StoreContactRequest extends FormRequest
             'number_of_children' => 'nullable|integer|min:0',
             'id_number' => 'required|string|unique:contacts,id_number|max:50',
             'address' => 'nullable|string',
+            'company_address' => 'nullable|string',
             'city' => 'nullable|string|max:100',
+            'city_id' => 'nullable|exists:cities,id',
             'country' => 'nullable|string|max:100',
             'notes' => 'nullable|string',
             'profile_complete' => 'nullable|boolean',
+            // Bank accounts validation
+            'bank_accounts' => 'nullable|array',
+            'bank_accounts.*.bank_name' => 'required_with:bank_accounts|string|max:255',
+            'bank_accounts.*.account_number' => 'required_with:bank_accounts|string|max:255',
         ];
     }
 }

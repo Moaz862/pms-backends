@@ -184,9 +184,11 @@ return [
     ],
 
     // Bounce Penalty Configuration
+    // ⚠️ Auto-posting of penalty fees is DISABLED
+    // Penalty fees must be manually added via New Receipt Voucher in /finance/receipts
     'bounce_penalty' => [
-        'enabled' => true,
-        'amount' => 500, // AED
+        'enabled' => false, // Changed from true - auto-posting disabled
+        'amount' => 500, // AED (for reference only, not auto-posted)
         'account_code' => '4060',
         'account_name' => 'Penalty Income'
     ],
