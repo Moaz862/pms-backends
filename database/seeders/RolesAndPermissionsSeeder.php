@@ -25,6 +25,8 @@ class RolesAndPermissionsSeeder extends Seeder
             ['name' => 'properties.create', 'display_name' => 'Create Properties', 'module' => 'properties'],
             ['name' => 'properties.edit', 'display_name' => 'Edit Properties', 'module' => 'properties'],
             ['name' => 'properties.delete', 'display_name' => 'Delete Properties', 'module' => 'properties'],
+            ['name' => 'properties.export', 'display_name' => 'Export Properties', 'module' => 'properties'],
+            ['name' => 'properties.import', 'display_name' => 'Import Properties', 'module' => 'properties'],
             
             // Units
             ['name' => 'units.view', 'display_name' => 'View Units', 'module' => 'units'],
@@ -43,6 +45,11 @@ class RolesAndPermissionsSeeder extends Seeder
             ['name' => 'contracts.create', 'display_name' => 'Create Contracts', 'module' => 'contracts'],
             ['name' => 'contracts.edit', 'display_name' => 'Edit Contracts', 'module' => 'contracts'],
             ['name' => 'contracts.delete', 'display_name' => 'Delete Contracts', 'module' => 'contracts'],
+            ['name' => 'contracts.renew', 'display_name' => 'Renew Contracts', 'module' => 'contracts'],
+            ['name' => 'contracts.terminate', 'display_name' => 'Terminate Contracts', 'module' => 'contracts'],
+            ['name' => 'contracts.approve', 'display_name' => 'Approve Contracts', 'module' => 'contracts'],
+            ['name' => 'contracts.export', 'display_name' => 'Export Contracts', 'module' => 'contracts'],
+            ['name' => 'contracts.import', 'display_name' => 'Import Contracts', 'module' => 'contracts'],
             
             // Financial - Payments
             ['name' => 'payments.view', 'display_name' => 'View Payments', 'module' => 'financial'],
@@ -55,6 +62,14 @@ class RolesAndPermissionsSeeder extends Seeder
             ['name' => 'cheques.create', 'display_name' => 'Create Cheques', 'module' => 'financial'],
             ['name' => 'cheques.edit', 'display_name' => 'Edit Cheques', 'module' => 'financial'],
             ['name' => 'cheques.delete', 'display_name' => 'Delete Cheques', 'module' => 'financial'],
+            ['name' => 'cheques.submit', 'display_name' => 'Submit Cheques to Bank', 'module' => 'financial'],
+            ['name' => 'cheques.bounce', 'display_name' => 'Mark Cheques as Bounced', 'module' => 'financial'],
+            ['name' => 'cheques.clear', 'display_name' => 'Clear Cheques', 'module' => 'financial'],
+            ['name' => 'cheques.hold', 'display_name' => 'Put Cheques on Hold', 'module' => 'financial'],
+            ['name' => 'cheques.cancel', 'display_name' => 'Cancel Cheques', 'module' => 'financial'],
+            ['name' => 'cheques.replace', 'display_name' => 'Replace Cheques', 'module' => 'financial'],
+            ['name' => 'cheques.partial_payment', 'display_name' => 'Process Partial Payments', 'module' => 'financial'],
+            ['name' => 'cheques.reports', 'display_name' => 'View Cheque Reports', 'module' => 'financial'],
             
             // Reports Module
             ['name' => 'reports.view', 'display_name' => 'View Reports', 'module' => 'reports'],
@@ -66,6 +81,12 @@ class RolesAndPermissionsSeeder extends Seeder
             // Financial - General
             ['name' => 'financial.view', 'display_name' => 'View Financial Accounts', 'module' => 'financial'],
             ['name' => 'financial.manage_cheques', 'display_name' => 'Manage Cheques', 'module' => 'financial'],
+            ['name' => 'financial.chart_of_accounts', 'display_name' => 'Manage Chart of Accounts', 'module' => 'financial'],
+            ['name' => 'financial.journal_entries', 'display_name' => 'Manage Journal Entries', 'module' => 'financial'],
+            ['name' => 'financial.payables', 'display_name' => 'Manage Payables', 'module' => 'financial'],
+            ['name' => 'financial.receivables', 'display_name' => 'Manage Receivables', 'module' => 'financial'],
+            ['name' => 'financial.bank_reconciliation', 'display_name' => 'Bank Reconciliation', 'module' => 'financial'],
+            ['name' => 'financial.issued_cheques', 'display_name' => 'Manage Issued Cheques', 'module' => 'financial'],
             
             // Maintenance
             ['name' => 'maintenance.view', 'display_name' => 'View Maintenance Requests', 'module' => 'maintenance'],

@@ -6,10 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreContactRequest;
 use App\Http\Requests\UpdateContactRequest;
 use App\Models\Contact;
+use App\Models\BankAccount;
 use App\Models\City;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\DB;
 
 class ContactController extends Controller
 {
@@ -20,7 +22,7 @@ class ContactController extends Controller
     {
         try {
             $user = auth()->user();
-            $query = Contact::with('bankAccounts');
+            $query = Contact::with(['bankAccounts', 'contactType']);
 
             Log::info('ContactController::index - Starting', [
                 'user' => $user ? $user->id : 'null',
@@ -162,37 +164,71 @@ class ContactController extends Controller
      */
     public function store(StoreContactRequest $request): JsonResponse
     {
-        $data = $request->validated();
-        
-        // Normalize type if provided (convert "gov/legal" to "gov_legal")
-        if (isset($data['type'])) {
-            $data['type'] = strtolower(str_replace(['/', ' '], '_', $data['type']));
-        }
-        
-        // Handle contact_type_id: if provided, get the type code from contact_types table
-        if (isset($data['contact_type_id']) && !isset($data['type'])) {
-            $contactType = \App\Models\ContactType::find($data['contact_type_id']);
-            if ($contactType) {
-                $data['type'] = $contactType->code;
+        try {
+            DB::beginTransaction();
+            
+            $data = $request->validated();
+            
+            // Extract bank accounts if present
+            $bankAccounts = $data['bank_accounts'] ?? [];
+            unset($data['bank_accounts']);
+            
+            // Normalize type if provided (convert "gov/legal" to "gov_legal")
+            if (isset($data['type'])) {
+                $data['type'] = strtolower(str_replace(['/', ' '], '_', $data['type']));
             }
-        }
-        
-        // If type is provided but contact_type_id is not, try to find contact_type_id
-        if (isset($data['type']) && !isset($data['contact_type_id'])) {
-            $contactType = \App\Models\ContactType::where('code', $data['type'])->first();
-            if ($contactType) {
-                $data['contact_type_id'] = $contactType->id;
+            
+            // Handle contact_type_id: if provided, get the type code from contact_types table
+            if (isset($data['contact_type_id']) && !isset($data['type'])) {
+                $contactType = \App\Models\ContactType::find($data['contact_type_id']);
+                if ($contactType) {
+                    $data['type'] = $contactType->code;
+                }
             }
-        }
-        
-        $contact = Contact::create($data);
-        $contact->load(['bankAccounts', 'contactType']);
+            
+            // If type is provided but contact_type_id is not, try to find contact_type_id
+            if (isset($data['type']) && !isset($data['contact_type_id'])) {
+                $contactType = \App\Models\ContactType::where('code', $data['type'])->first();
+                if ($contactType) {
+                    $data['contact_type_id'] = $contactType->id;
+                }
+            }
+            
+            $contact = Contact::create($data);
+            
+            // Create bank accounts if provided
+            if (!empty($bankAccounts)) {
+                foreach ($bankAccounts as $bankAccount) {
+                    $contact->bankAccounts()->create([
+                        'bank_name' => $bankAccount['bank_name'],
+                        'account_number' => $bankAccount['account_number'],
+                    ]);
+                }
+            }
+            
+            $contact->load(['bankAccounts', 'contactType']);
+            
+            DB::commit();
 
-        return response()->json([
-            'success' => true,
-            'data' => $contact,
-            'message' => 'Contact created successfully'
-        ], 201);
+            return response()->json([
+                'success' => true,
+                'data' => $contact,
+                'message' => 'Contact created successfully'
+            ], 201);
+            
+        } catch (\Exception $e) {
+            DB::rollBack();
+            Log::error('Error creating contact: ' . $e->getMessage(), [
+                'exception' => $e,
+                'request_data' => $request->all()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to create contact',
+                'error' => config('app.debug') ? $e->getMessage() : 'An error occurred while creating the contact'
+            ], 500);
+        }
     }
 
     /**
@@ -214,37 +250,99 @@ class ContactController extends Controller
      */
     public function update(UpdateContactRequest $request, Contact $contact): JsonResponse
     {
-        $data = $request->validated();
-        
-        // Normalize type if provided (convert "gov/legal" to "gov_legal")
-        if (isset($data['type'])) {
-            $data['type'] = strtolower(str_replace(['/', ' '], '_', $data['type']));
-        }
-        
-        // Handle contact_type_id: if provided, get the type code from contact_types table
-        if (isset($data['contact_type_id']) && !isset($data['type'])) {
-            $contactType = \App\Models\ContactType::find($data['contact_type_id']);
-            if ($contactType) {
-                $data['type'] = $contactType->code;
+        try {
+            DB::beginTransaction();
+            
+            $data = $request->validated();
+            
+            // Extract bank accounts if present
+            $bankAccounts = $data['bank_accounts'] ?? null;
+            unset($data['bank_accounts']);
+            
+            // Normalize type if provided (convert "gov/legal" to "gov_legal")
+            if (isset($data['type'])) {
+                $data['type'] = strtolower(str_replace(['/', ' '], '_', $data['type']));
             }
-        }
-        
-        // If type is provided but contact_type_id is not, try to find contact_type_id
-        if (isset($data['type']) && !isset($data['contact_type_id'])) {
-            $contactType = \App\Models\ContactType::where('code', $data['type'])->first();
-            if ($contactType) {
-                $data['contact_type_id'] = $contactType->id;
+            
+            // Handle contact_type_id: if provided, get the type code from contact_types table
+            if (isset($data['contact_type_id']) && !isset($data['type'])) {
+                $contactType = \App\Models\ContactType::find($data['contact_type_id']);
+                if ($contactType) {
+                    $data['type'] = $contactType->code;
+                }
             }
-        }
-        
-        $contact->update($data);
-        $contact->load(['bankAccounts', 'contactType']);
+            
+            // If type is provided but contact_type_id is not, try to find contact_type_id
+            if (isset($data['type']) && !isset($data['contact_type_id'])) {
+                $contactType = \App\Models\ContactType::where('code', $data['type'])->first();
+                if ($contactType) {
+                    $data['contact_type_id'] = $contactType->id;
+                }
+            }
+            
+            $contact->update($data);
+            
+            // Handle bank accounts update if provided
+            if ($bankAccounts !== null) {
+                // Get existing bank account IDs from the request
+                $providedBankAccountIds = collect($bankAccounts)
+                    ->pluck('id')
+                    ->filter()
+                    ->toArray();
+                
+                // Delete bank accounts that are not in the provided list
+                $contact->bankAccounts()
+                    ->whereNotIn('id', $providedBankAccountIds)
+                    ->delete();
+                
+                // Update or create bank accounts
+                foreach ($bankAccounts as $bankAccountData) {
+                    if (isset($bankAccountData['id'])) {
+                        // Update existing bank account
+                        $bankAccount = BankAccount::where('id', $bankAccountData['id'])
+                            ->where('contact_id', $contact->id)
+                            ->first();
+                        
+                        if ($bankAccount) {
+                            $bankAccount->update([
+                                'bank_name' => $bankAccountData['bank_name'],
+                                'account_number' => $bankAccountData['account_number'],
+                            ]);
+                        }
+                    } else {
+                        // Create new bank account
+                        $contact->bankAccounts()->create([
+                            'bank_name' => $bankAccountData['bank_name'],
+                            'account_number' => $bankAccountData['account_number'],
+                        ]);
+                    }
+                }
+            }
+            
+            $contact->load(['bankAccounts', 'contactType']);
+            
+            DB::commit();
 
-        return response()->json([
-            'success' => true,
-            'data' => $contact,
-            'message' => 'Contact updated successfully'
-        ]);
+            return response()->json([
+                'success' => true,
+                'data' => $contact,
+                'message' => 'Contact updated successfully'
+            ]);
+            
+        } catch (\Exception $e) {
+            DB::rollBack();
+            Log::error('Error updating contact: ' . $e->getMessage(), [
+                'exception' => $e,
+                'contact_id' => $contact->id,
+                'request_data' => $request->all()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to update contact',
+                'error' => config('app.debug') ? $e->getMessage() : 'An error occurred while updating the contact'
+            ], 500);
+        }
     }
 
     /**

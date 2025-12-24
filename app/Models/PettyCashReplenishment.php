@@ -12,6 +12,7 @@ class PettyCashReplenishment extends Model
 
     protected $fillable = [
         'fund_id',
+        'replenishment_number',
         'request_date',
         'amount',
         'reason',

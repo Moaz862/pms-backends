@@ -212,6 +212,10 @@ Route::middleware(['auth:sanctum'])->group(function () {
         ->name('contract-terms.index');
     
     Route::apiResource('contracts', App\Http\Controllers\API\ContractController::class);
+    Route::post('contracts/multi', [App\Http\Controllers\API\ContractController::class, 'storeMulti'])
+        ->name('contracts.store-multi');
+    Route::post('contracts/multi/{contract}/renew', [App\Http\Controllers\API\ContractController::class, 'renewMulti'])
+        ->name('contracts.renew-multi');
     Route::apiResource('bookings', App\Http\Controllers\API\BookingController::class);
     Route::post('bookings/{id}/convert-to-contract', [App\Http\Controllers\API\BookingController::class, 'convertToContract']);
     Route::get('bookings/count', [App\Http\Controllers\API\BookingController::class, 'count']);
@@ -516,6 +520,8 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::get('accounting/receipt-vouchers', [App\Http\Controllers\Api\AccountingController::class, 'getReceiptVouchers']);
     Route::post('accounting/receipt-vouchers', [App\Http\Controllers\Api\AccountingController::class, 'createReceiptVoucher']);
     Route::post('accounting/receipt-vouchers/{id}/approve', [App\Http\Controllers\Api\AccountingController::class, 'approveReceipt']);
+    Route::delete('accounting/receipt-vouchers/{id}', [App\Http\Controllers\Api\AccountingController::class, 'deleteReceiptVoucher']);
+    Route::post('accounting/receipt-vouchers/{id}/reverse', [App\Http\Controllers\Api\AccountingController::class, 'reverseReceiptVoucher']);
     
     // Receipt Helper Routes
     Route::get('contacts/{id}/contracts', [App\Http\Controllers\Api\AccountingController::class, 'getContactContracts']);
@@ -535,6 +541,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::delete('final-settlements/{id}', [App\Http\Controllers\Api\FinalSettlementController::class, 'destroy']);
     Route::post('final-settlements/calculate', [App\Http\Controllers\Api\FinalSettlementController::class, 'calculate']);
     Route::post('final-settlements/{id}/approve', [App\Http\Controllers\Api\FinalSettlementController::class, 'approve']);
+    Route::get('final-settlements/{id}/download', [App\Http\Controllers\Api\FinalSettlementController::class, 'download']);
     Route::get('contracts/{contractId}/settlement-details', [App\Http\Controllers\Api\FinalSettlementController::class, 'getContractDetails']);
     
     // Owner Settlements (Landlord Accounting)
@@ -583,6 +590,11 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::get('payables/contractor-bank-accounts', [PayablesController::class, 'getContractorBankAccounts'])->name('payables.contractor-bank-accounts');
     Route::patch('payables/{id}/status', [PayablesController::class, 'updateStatus'])->name('payables.update-status');
     
+    // Payables Reports & Export (must come before {id} routes)
+    Route::get('payables/reports', [PayablesController::class, 'reports'])->name('payables.reports');
+    Route::get('payables/reports/export/excel', [PayablesController::class, 'exportExcel'])->name('payables.export.excel');
+    Route::get('payables/reports/export/pdf', [PayablesController::class, 'exportPDF'])->name('payables.export.pdf');
+    
     // Multi-unit payables (create with items)
     Route::post('payables/multi-unit', [PayablesController::class, 'storeWithItems'])->name('payables.store-with-items');
     
@@ -600,10 +612,20 @@ Route::middleware(['auth:sanctum'])->group(function () {
     // Fix missing journal entries
     Route::post('payables/fix-missing-journal-entries', [PayablesController::class, 'fixMissingJournalEntries'])->name('payables.fix-missing-journal-entries');
     
+    // Fix payment_for field for issued cheque payables
+    Route::post('payables/fix-issued-cheque-payment-for', [PayablesController::class, 'fixIssuedChequePaymentFor'])->name('payables.fix-issued-cheque-payment-for');
+    
     // Line items (multi-unit) routes
     Route::post('payables/{payable}/items', [PayablesController::class, 'addItem'])->name('payables.add-item');
     Route::put('payables/{payable}/items/{item}', [PayablesController::class, 'updateItem'])->name('payables.update-item');
     Route::delete('payables/{payable}/items/{item}', [PayablesController::class, 'deleteItem'])->name('payables.delete-item');
+    
+    // Petty Cash Funds
+    Route::get('petty-cash-funds', [App\Http\Controllers\Api\PettyCashFundsController::class, 'index'])->name('petty-cash-funds.index');
+    Route::post('petty-cash-funds', [App\Http\Controllers\Api\PettyCashFundsController::class, 'store'])->name('petty-cash-funds.store');
+    Route::get('petty-cash-funds/{id}', [App\Http\Controllers\Api\PettyCashFundsController::class, 'show'])->name('petty-cash-funds.show');
+    Route::put('petty-cash-funds/{id}', [App\Http\Controllers\Api\PettyCashFundsController::class, 'update'])->name('petty-cash-funds.update');
+    Route::delete('petty-cash-funds/{id}', [App\Http\Controllers\Api\PettyCashFundsController::class, 'destroy'])->name('petty-cash-funds.destroy');
 });
 
 /*

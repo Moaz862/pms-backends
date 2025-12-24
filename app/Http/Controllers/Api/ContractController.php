@@ -5,6 +5,8 @@ namespace App\Http\Controllers\API;
 use App\Http\Controllers\Controller;
 use App\Models\Contract;
 use App\Models\Cheque;
+use App\Models\ContractUnit;
+use App\Models\Unit;
 use App\Models\Payment;
 use App\Services\AccountingService;
 use Illuminate\Http\Request;
@@ -141,7 +143,7 @@ class ContractController extends Controller
                 ->select([
                     'id', 'contract_id', 'reference', 'property_id', 'property_name', 
                     'property_type', 'unit_number', 'tenant_name', 'rent_amount', 
-                    'status', 'contract_type',
+                    'status', 'contract_type', 'unit_mode',
                     'start_date', 'end_date', 'created_at', 
                     'updated_at'
                 ])
@@ -679,6 +681,7 @@ class ContractController extends Controller
         $manualInstallments = $contractData['manual_installments'] ?? [];
         $chequeDetails = $contractData['cheque_details'] ?? [];
         $vatPercent = $contractData['vat_percent'] ?? 0;
+        $primaryContractUnitId = $this->getPrimaryContractUnitId($contract);
 
         // 🛡️ DUPLICATION PREVENTION - Check for existing cheques
         $existingCheques = \App\Models\Cheque::where('contract_id', $contract->id)->count();
@@ -832,6 +835,7 @@ class ContractController extends Controller
         $manualInstallments = $contractData['manual_installments'] ?? [];
         $chequeDetails = $contractData['cheque_details'] ?? [];
         $vatPercent = $contractData['vat_percent'] ?? 0;
+        $primaryContractUnitId = $this->getPrimaryContractUnitId($contract); // Define the variable!
 
         $chequesCreated = 0;
 
@@ -856,20 +860,21 @@ class ContractController extends Controller
                 
                 if (strtolower($paymentType) === 'cheque') {
                     \App\Models\Cheque::create([
-                'cheque_number' => $chequeDetail['cheque_number'] ?? '',
+                        'cheque_number' => $chequeDetail['cheque_number'] ?? '',
                         'amount' => $installment['amount'] ?? 0,
                         'currency' => 'AED',
                         'method' => 'Cheque',
                         'issue_date' => $contractData['start_date'] ?? date('Y-m-d'),
                         'due_date' => $installment['dueDate'] ?? date('Y-m-d'),
-                'bank_name' => $chequeDetail['bank_name'] ?? '',
-                'account_number' => $chequeDetail['account_number'] ?? '',
+                        'bank_name' => $chequeDetail['bank_name'] ?? '',
+                        'account_number' => $chequeDetail['account_number'] ?? '',
                         'status' => 'new',
-                'receipt' => $receiptNumber,
+                        'receipt' => $receiptNumber,
                         'received_from' => $contractData['tenant_name'] ?? '',
                         'fee_item' => $this->getOrdinalNumber($index + 1) . ' Installment',
                         'pay_to' => $contractData['property_owner_name'] ?? '',
-                'contract_id' => $contract->id,
+                        'contract_id' => $contract->id,
+                        'contract_unit_id' => $primaryContractUnitId,
                         'contract_reference' => $contract->contract_id,
                         'property_id' => $contractData['property_id'] ?? null,
                         'property_name' => $contractData['property_name'] ?? '',
@@ -908,32 +913,33 @@ class ContractController extends Controller
                     $paymentType = $chequeDetail['payment_type'] ?? 'Cheque';
                     
                     if (strtolower($paymentType) === 'cheque') {
-                        \App\Models\Cheque::create([
-                            'cheque_number' => $chequeDetail['cheque_number'] ?? '',
+                    \App\Models\Cheque::create([
+                        'cheque_number' => $chequeDetail['cheque_number'] ?? '',
                         'amount' => $feeAmount,
-                            'currency' => 'AED',
-                            'method' => 'Cheque',
-                            'issue_date' => $contractData['start_date'] ?? date('Y-m-d'),
-                            'due_date' => $contractData['start_date'] ?? date('Y-m-d'),
-                            'bank_name' => $chequeDetail['bank_name'] ?? '',
-                            'account_number' => $chequeDetail['account_number'] ?? '',
-                            'status' => 'new',
-                            'receipt' => $receiptNumber,
-                            'received_from' => $contractData['tenant_name'] ?? '',
-                            'fee_item' => $fee['label'],
-                            'pay_to' => $contractData['property_owner_name'] ?? '',
-                            'contract_id' => $contract->id,
-                            'contract_reference' => $contract->contract_id,
-                            'property_id' => $contractData['property_id'] ?? null,
-                            'property_name' => $contractData['property_name'] ?? '',
-                            'unit_id' => $contractData['unit_id'] ?? null,
-                            'unit_number' => $contractData['unit_number'] ?? '',
-                            'tenant_id' => $contractData['tenant_id'] ?? null,
-                            'tenant_name' => $contractData['tenant_name'] ?? '',
-                            'voucher_number' => $receiptNumber,
-                            'is_on_hold' => false,
-                            'notes' => 'Auto-generated from contract creation'
-                        ]);
+                        'currency' => 'AED',
+                        'method' => 'Cheque',
+                        'issue_date' => $contractData['start_date'] ?? date('Y-m-d'),
+                        'due_date' => $contractData['start_date'] ?? date('Y-m-d'),
+                        'bank_name' => $chequeDetail['bank_name'] ?? '',
+                        'account_number' => $chequeDetail['account_number'] ?? '',
+                        'status' => 'new',
+                        'receipt' => $receiptNumber,
+                        'received_from' => $contractData['tenant_name'] ?? '',
+                        'fee_item' => $fee['label'],
+                        'pay_to' => $contractData['property_owner_name'] ?? '',
+                        'contract_id' => $contract->id,
+                        'contract_unit_id' => $primaryContractUnitId,
+                        'contract_reference' => $contract->contract_id,
+                        'property_id' => $contractData['property_id'] ?? null,
+                        'property_name' => $contractData['property_name'] ?? '',
+                        'unit_id' => $contractData['unit_id'] ?? null,
+                        'unit_number' => $contractData['unit_number'] ?? '',
+                        'tenant_id' => $contractData['tenant_id'] ?? null,
+                        'tenant_name' => $contractData['tenant_name'] ?? '',
+                        'voucher_number' => $receiptNumber,
+                        'is_on_hold' => false,
+                        'notes' => 'Auto-generated from contract creation'
+                    ]);
                         $chequesCreated++;
                     }
                     $chequeIndex++;
@@ -951,20 +957,21 @@ class ContractController extends Controller
                 if (strtolower($paymentType) === 'cheque') {
                     // Create cheque record for /cheques listing
                     \App\Models\Cheque::create([
-                    'cheque_number' => $chequeDetail['cheque_number'] ?? '',
+                        'cheque_number' => $chequeDetail['cheque_number'] ?? '',
                         'amount' => $row['amount'] ?? 0,
                         'currency' => 'AED',
                         'method' => 'Cheque',
                         'issue_date' => $contractData['start_date'] ?? date('Y-m-d'),
                         'due_date' => $row['dueDate'] ?? $contractData['start_date'] ?? date('Y-m-d'),
-                    'bank_name' => $chequeDetail['bank_name'] ?? '',
-                    'account_number' => $chequeDetail['account_number'] ?? '',
+                        'bank_name' => $chequeDetail['bank_name'] ?? '',
+                        'account_number' => $chequeDetail['account_number'] ?? '',
                         'status' => 'new',
-                    'receipt' => $receiptNumber,
+                        'receipt' => $receiptNumber,
                         'received_from' => $contractData['tenant_name'] ?? '',
                         'fee_item' => $row['feeItem'] ?? 'Unknown Fee',
                         'pay_to' => $contractData['property_owner_name'] ?? '',
-                    'contract_id' => $contract->id,
+                        'contract_id' => $contract->id,
+                        'contract_unit_id' => $primaryContractUnitId,
                         'contract_reference' => $contract->contract_id,
                         'property_id' => $contractData['property_id'] ?? null,
                         'property_name' => $contractData['property_name'] ?? '',
@@ -1941,6 +1948,336 @@ class ContractController extends Controller
         }
 
         return str_pad($nextNumber, 5, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Store a multi-unit contract (aggregate finance on primary unit)
+     */
+    public function storeMulti(Request $request): JsonResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'tenant_id' => 'required',
+            'property_id' => 'required',
+            'start_date' => 'required|date',
+            'end_date' => 'required|date|after:start_date',
+            'rent_amount' => 'required|numeric|min:0',
+            'payment_frequency' => 'required|string|in:MONTHLY,QUARTERLY,SEMI_ANNUAL,ANNUAL',
+            'number_of_installments' => 'required|integer|min:1',
+            'units' => 'required|array|min:1',
+            'units.*.unit_id' => 'required|distinct',
+            'primary_unit_id' => 'required',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Validation failed',
+                'errors' => $validator->errors()
+            ], 422);
+        }
+
+        try {
+            DB::beginTransaction();
+
+            $unitIds = collect($request->input('units', []))->pluck('unit_id')->filter()->unique()->values();
+            $primaryUnitId = $request->input('primary_unit_id');
+
+            if (!$unitIds->contains($primaryUnitId)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Primary unit must be included in units list'
+                ], 422);
+            }
+
+            $units = Unit::whereIn('id', $unitIds)->get()->keyBy('id');
+            if ($units->count() !== $unitIds->count()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'One or more units not found'
+                ], 404);
+            }
+
+            $primaryUnit = $units->get($primaryUnitId);
+            if (!$primaryUnit) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Primary unit not found'
+                ], 404);
+            }
+
+            $propertyId = $primaryUnit->property_id ?? $request->property_id;
+            $propertyMismatch = $units->first(function ($unit) use ($propertyId) {
+                return ($unit->property_id ?? null) !== $propertyId;
+            });
+            if ($propertyMismatch) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'All units must belong to the same property/owner'
+                ], 422);
+            }
+
+            $isRenewal = ($request->has('contract_type') && $request->contract_type === 'renew')
+                || ($request->has('renewal_type') && $request->renewal_type === 'RENEWAL')
+                || ($request->has('original_contract_id') && $request->original_contract_id);
+
+            if (!$isRenewal) {
+                foreach ($units as $unit) {
+                    if (!$unit->isAvailableForContract()) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'Unit is not available for contract creation. Only vacant or reserved units can be used.',
+                            'error' => 'UNIT_NOT_AVAILABLE',
+                            'unit_status' => $unit->status,
+                            'unit_id' => $unit->id,
+                        ], 422);
+                    }
+                }
+            }
+
+            $contractData = $request->all();
+            $contractData['unit_id'] = null; // Multi-unit contracts don't use this field; units are in contract_units table
+            $contractData['unit_number'] = $primaryUnit->unit_number ?? $primaryUnit->number ?? null;
+            $contractData['property_id'] = $propertyId;
+            $contractData['unit_mode'] = 'multi';
+            $contractData['contract_type'] = $contractData['contract_type'] ?? 'new';
+
+            if (empty($contractData['contract_id'])) {
+                $contractData['contract_id'] = $this->generateContractId();
+            }
+            if (empty($contractData['reference'])) {
+                $contractData['reference'] = $contractData['contract_id'];
+            }
+            if (!isset($contractData['status'])) {
+                $contractData['status'] = 'draft';
+            }
+
+            // Decode JSON fields if needed
+            foreach (['installment_schedule', 'manual_installments', 'cheque_details', 'paid_items'] as $jsonField) {
+                if (isset($contractData[$jsonField]) && is_string($contractData[$jsonField])) {
+                    $decoded = json_decode($contractData[$jsonField], true);
+                    if (json_last_error() === JSON_ERROR_NONE) {
+                        $contractData[$jsonField] = $decoded;
+                    }
+                }
+            }
+
+            $contract = Contract::create($contractData);
+
+            // Create contract_units (primary + secondary)
+            foreach ($units as $unit) {
+                ContractUnit::create([
+                    'contract_id' => $contract->id,
+                    'unit_id' => $unit->id,
+                    'unit_number' => $unit->unit_number ?? $unit->number ?? null,
+                    'is_primary' => $unit->id === $primaryUnitId,
+                ]);
+
+                // Mark ALL units (including primary) as occupied
+                try {
+                    if ($unit->isAvailableForContract()) {
+                        $isPrimary = $unit->id === $primaryUnitId;
+                        $statusMessage = $isPrimary 
+                            ? "Primary unit occupied due to multi-unit contract: {$contract->contract_id}"
+                            : "Secondary unit occupied due to multi-unit contract: {$contract->contract_id}";
+                        
+                        $unit->changeStatus(
+                            'occupied',
+                            'contract_created',
+                            $contract->id,
+                            auth()->id(),
+                            $statusMessage
+                        );
+                        
+                        \Log::info('✅ Unit status changed to occupied', [
+                            'unit_id' => $unit->id,
+                            'unit_number' => $unit->unit_number ?? $unit->number,
+                            'is_primary' => $isPrimary,
+                            'contract_id' => $contract->id,
+                        ]);
+                    }
+                } catch (\Exception $e) {
+                    \Log::warning('Failed to change unit status for multi-unit contract: ' . $e->getMessage(), [
+                        'unit_id' => $unit->id,
+                        'contract_id' => $contract->id,
+                    ]);
+                }
+            }
+
+            \Log::info('📍 Before fresh(): Contract units created', [
+                'contract_id' => $contract->id,
+                'unit_count' => $units->count()
+            ]);
+
+            // Refresh contract to load the newly created contractUnits relationship
+            $contract = $contract->fresh(['contractUnits']);
+
+            \Log::info('📍 After fresh(): Contract refreshed', [
+                'contract_id' => $contract->id,
+                'contractUnits_loaded' => $contract->contractUnits !== null,
+                'contractUnits_count' => $contract->contractUnits ? $contract->contractUnits->count() : 0
+            ]);
+
+            // Reuse existing cheque + receipt creation (aggregate schedule)
+            if (isset($contractData['installment_schedule']) && is_array($contractData['installment_schedule'])) {
+                $this->createChequesFromSchedule($contract, $contractData);
+            }
+
+            $this->processPaidItems($contract, $contractData);
+
+            DB::commit();
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Multi-unit contract created successfully',
+                'data' => $contract->fresh()
+            ], 201);
+        } catch (\Exception $e) {
+            DB::rollBack();
+            \Log::error('Multi-unit contract creation failed: ' . $e->getMessage(), [
+                'trace' => $e->getTraceAsString()
+            ]);
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to create multi-unit contract',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Renew a multi-unit contract (aggregate finance on primary unit)
+     */
+    public function renewMulti(int $id, Request $request): JsonResponse
+    {
+        $original = Contract::with('contractUnits')->findOrFail($id);
+        if (($original->unit_mode ?? 'single') !== 'multi') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Contract is not multi-unit'
+            ], 422);
+        }
+
+        // Default units from original if not provided
+        $unitsPayload = $request->input('units');
+        if (!$unitsPayload) {
+            $unitsPayload = $original->contractUnits->map(function ($cu) {
+                return ['unit_id' => $cu->unit_id, 'is_primary' => $cu->is_primary];
+            })->values()->toArray();
+            $request->merge(['units' => $unitsPayload]);
+        }
+
+        $primaryUnitId = $request->input('primary_unit_id');
+        if (!$primaryUnitId) {
+            $primaryFromOriginal = $original->contractUnits->firstWhere('is_primary', true);
+            if ($primaryFromOriginal) {
+                $request->merge(['primary_unit_id' => $primaryFromOriginal->unit_id]);
+            }
+        }
+
+        $request->merge([
+            'contract_type' => 'renew',
+            'renewal_type' => 'RENEWAL',
+            'original_contract_id' => $original->id,
+            'property_id' => $request->input('property_id', $original->property_id),
+            'tenant_id' => $request->input('tenant_id', $original->tenant_id),
+        ]);
+
+        return $this->storeMulti($request);
+    }
+
+    /**
+     * Helper: get primary contract_unit id for a contract
+     */
+    private function getPrimaryContractUnitId(Contract $contract): ?int
+    {
+        \Log::info('📍 getPrimaryContractUnitId called', [
+            'contract_id' => $contract->id,
+            'unit_mode' => $contract->unit_mode ?? 'not set'
+        ]);
+
+        if (($contract->unit_mode ?? 'single') !== 'multi') {
+            \Log::info('📍 Not a multi-unit contract, returning null');
+            return null;
+        }
+
+        $primaryId = $contract->contractUnits()
+            ->where('is_primary', true)
+            ->value('id');
+
+        \Log::info('📍 Primary contract unit ID retrieved', [
+            'primary_unit_id' => $primaryId
+        ]);
+
+        return $primaryId;
+    }
+
+    /**
+     * Handle paid items voucher creation (shared logic)
+     */
+    private function processPaidItems(Contract $contract, array $contractData): void
+    {
+        $paidItems = $contractData['paid_items'] ?? [];
+        if (is_string($paidItems)) {
+            $paidItems = json_decode($paidItems, true) ?? [];
+        }
+
+        $primaryContractUnitId = $this->getPrimaryContractUnitId($contract);
+
+        if (!is_array($paidItems) || empty($paidItems)) {
+            \Log::info('🔍 No paid_items found or not an array (multi-unit)');
+            return;
+        }
+
+        try {
+            $chartOfAccountsExists = \App\Models\ChartOfAccount::count() > 0;
+
+            if (!$chartOfAccountsExists) {
+                \Log::warning('🔍 Chart of Accounts not found - creating receipt vouchers without accounting integration (multi-unit)');
+                foreach ($paidItems as $paidItem) {
+                    if (in_array($paidItem['payment_type'], ['CASH', 'BANK_TRANSFER'])) {
+                        $isCashPayment = strtoupper($paidItem['payment_type']) === 'CASH';
+                        $voucherStatus = $isCashPayment ? 'PENDING' : 'POSTED';
+                        $approvalStatus = $isCashPayment ? 'PENDING' : 'DRAFT';
+
+                        \App\Models\FinancialVoucher::create([
+                            'voucher_number' => $this->generateVoucherNumber(),
+                            'voucher_type' => 'RECEIPT',
+                            'voucher_date' => now()->toDateString(),
+                            'contract_id' => $contract->id,
+                            'contract_unit_id' => $primaryContractUnitId,
+                            'tenant_id' => $contract->tenant_id,
+                            'amount' => $paidItem['amount'],
+                            'payment_method' => $paidItem['payment_type'],
+                            'payment_reference' => $paidItem['payment_reference'] ?? null,
+                            'fee_item' => $paidItem['fee_item'],
+                            'receipt_from' => $contract->tenant_name ?? 'Unknown',
+                            'property_name' => $contract->property_name ?? 'Unknown',
+                            'unit_number' => $contract->unit_number ?? 'Unknown',
+                            'bank_account' => $this->getBankAccountDetailsForPaidItem($paidItem, $contract)['account_number'] . ' - ' . $this->getBankAccountDetailsForPaidItem($paidItem, $contract)['bank_name'],
+                            'status' => $voucherStatus,
+                            'approval_status' => $approvalStatus,
+                            'created_by' => auth()->id() ?? 1
+                        ]);
+                    }
+                }
+            } else {
+                foreach ($paidItems as $paidItem) {
+                    if (in_array($paidItem['payment_type'], ['CASH', 'BANK_TRANSFER'])) {
+                        $bankAccountDetails = $this->getBankAccountDetailsForPaidItem($paidItem, $contract);
+                        $this->accountingService->createReceiptVoucher(
+                            $contract,
+                            $paidItem['fee_item'],
+                            $paidItem['amount'],
+                            $paidItem['payment_type'],
+                            $paidItem['payment_reference'] ?? null,
+                            $bankAccountDetails
+                        );
+                    }
+                }
+            }
+        } catch (\Exception $accountingError) {
+            \Log::error('Accounting integration error (multi-unit): ' . $accountingError->getMessage());
+        }
     }
 
 

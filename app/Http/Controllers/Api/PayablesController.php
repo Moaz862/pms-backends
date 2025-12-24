@@ -8,6 +8,7 @@ use App\Models\FinancialVoucher;
 use App\Models\Contact;
 use App\Models\Property;
 use App\Models\Unit;
+use App\Models\PaymentCategory;
 use App\Services\AccountingService;
 use App\Models\FinanceAuditLog;
 use Illuminate\Http\Request;
@@ -47,11 +48,14 @@ class PayablesController extends Controller
         $accessibleBranchIds = $user->getAccessibleBranchIds();
         
         if (empty($accessibleBranchIds)) {
-            // User has no branch access, return empty result
-            $query->whereRaw('1 = 0');
+            // User has no branch access, show records without branch assignment
+            $query->whereNull('branch_id');
         } else {
-            // Filter by accessible branches
-            $query->whereIn('branch_id', $accessibleBranchIds);
+            // Filter by accessible branches OR NULL (unassigned to any branch)
+            $query->where(function($q) use ($accessibleBranchIds) {
+                $q->whereIn('branch_id', $accessibleBranchIds)
+                  ->orWhereNull('branch_id');
+            });
         }
         
         return $query;
@@ -114,15 +118,27 @@ class PayablesController extends Controller
                 $payablesQuery->where('contractor_id', $request->contractor_id);
             }
 
-            if ($request->has('search')) {
+            if ($request->has('search') && !empty($request->search)) {
                 $search = $request->search;
                 $payablesQuery->where(function($q) use ($search) {
                     $q->where('voucher_number', 'like', "%{$search}%")
                       ->orWhere('receipt_number', 'like', "%{$search}%")
                       ->orWhere('remarks', 'like', "%{$search}%")
                       ->orWhere('pay_to', 'like', "%{$search}%")
+                      ->orWhere('cheque_number', 'like', "%{$search}%")
+                      ->orWhere('invoice_number', 'like', "%{$search}%")
+                      ->orWhere('bank_account', 'like', "%{$search}%")
                       ->orWhereHas('contractor', function($subQ) use ($search) {
-                          $subQ->where('name', 'like', "%{$search}%");
+                          $subQ->where('name', 'like', "%{$search}%")
+                               ->orWhere('email', 'like', "%{$search}%")
+                               ->orWhere('mobile', 'like', "%{$search}%");
+                      })
+                      ->orWhereHas('property', function($subQ) use ($search) {
+                          $subQ->where('name', 'like', "%{$search}%")
+                               ->orWhere('reference', 'like', "%{$search}%");
+                      })
+                      ->orWhereHas('unit', function($subQ) use ($search) {
+                          $subQ->where('unit_number', 'like', "%{$search}%");
                       });
                 });
             }
@@ -213,10 +229,49 @@ class PayablesController extends Controller
     }
 
     /**
+     * Get valid payment category values (including legacy and database categories)
+     */
+    private function getValidPaymentCategories(): array
+    {
+        // Legacy hardcoded categories (for backward compatibility)
+        $legacyCategories = [
+            'GENERAL',
+            'BUILDING_EXPENSES',
+            'OFFICE_EXPENSES',
+            'ADVANCE_PAYMENT',
+            'BANK_DEPOSIT',
+            'OWNER_PAYMENTS',
+            'PETTY_CASH_FEEDING',
+            'REFUND_TO_CUSTOMER',
+            'DEBT_NOTE_ADJUSTMENT',
+            'ADJUSTMENT',
+            'SUPPLIER_PAYMENTS',
+            'CASH_FEEDING',
+            'CASH_TRANSFER'
+        ];
+
+        // Get categories from database
+        $dbCategories = PaymentCategory::where('is_active', true)
+            ->pluck('name')
+            ->map(function($name) {
+                // Convert to uppercase with underscores (e.g., "Weekly Purchase" -> "WEEKLY_PURCHASE")
+                return strtoupper(str_replace(' ', '_', $name));
+            })
+            ->toArray();
+
+        // Combine and return unique values
+        return array_unique(array_merge($legacyCategories, $dbCategories));
+    }
+
+    /**
      * Store a newly created payable
      */
     public function store(Request $request): JsonResponse
     {
+        // Get valid payment categories dynamically
+        $validPaymentCategories = $this->getValidPaymentCategories();
+        $paymentForRule = 'required|in:' . implode(',', $validPaymentCategories);
+
         $validator = Validator::make($request->all(), [
             'contractor_id' => 'nullable|exists:contacts,id',
             'pay_to' => 'nullable|string|max:255',
@@ -225,7 +280,7 @@ class PayablesController extends Controller
             'payment_type' => 'required|in:CHEQUE,CASH,BANK_TRANSFER',
             'cheque_number' => 'nullable|string|max:50',
             'bank_transfer_number' => 'nullable|string|max:255',
-            'payment_for' => 'required|in:GENERAL,BUILDING_EXPENSES,OFFICE_EXPENSES,ADVANCE_PAYMENT,BANK_DEPOSIT,OWNER_PAYMENTS,PETTY_CASH_FEEDING,REFUND_TO_CUSTOMER,DEBT_NOTE_ADJUSTMENT,ADJUSTMENT,SUPPLIER_PAYMENTS,CASH_FEEDING,CASH_TRANSFER',
+            'payment_for' => $paymentForRule,
             'property_id' => 'nullable|exists:properties,id',
             'unit_id' => 'nullable|exists:units,id',
             'bank_account' => 'nullable|string|max:255',
@@ -246,6 +301,79 @@ class PayablesController extends Controller
             ], 422);
         }
 
+        // ============================================================
+        // LOGICAL VALIDATION: Contact type vs Payment type matching
+        // ============================================================
+        if ($request->contractor_id && $request->payment_for) {
+            $contractor = Contact::find($request->contractor_id);
+            if ($contractor) {
+                $contactType = strtoupper(trim($contractor->type ?? $contractor->contact_type ?? ''));
+                $paymentFor = $request->payment_for;
+                
+                $errors = [];
+                
+                // Validate Vendor/Service cannot do Petty Cash or Owner/Employee payments
+                if (in_array($contactType, ['VENDOR', 'SERVICE', 'SUPPLIER', 'SERVICE_PROVIDER', 'CONTRACTOR'])) {
+                    if (in_array($paymentFor, ['PETTY_CASH_FEEDING', 'OWNER_PAYMENTS', 'EMPLOYEE_PAYMENT'])) {
+                        $errors[] = "Vendors/Suppliers cannot be used for {$paymentFor}. Please select a contact with Contact Source Type = Vendor/Service.";
+                    }
+                }
+                
+                // Validate Owner can only do Owner Payments
+                if ($contactType === 'OWNER') {
+                    if ($paymentFor !== 'OWNER_PAYMENTS') {
+                        $errors[] = "Owners can only be used for OWNER_PAYMENTS. Please select Contact Source Type = Owner Payment.";
+                    }
+                }
+                
+                // Validate Employee can only do Employee Payment or Petty Cash
+                if ($contactType === 'EMPLOYEE') {
+                    if (!in_array($paymentFor, ['EMPLOYEE_PAYMENT', 'PETTY_CASH_FEEDING'])) {
+                        $errors[] = "Employees can only be used for EMPLOYEE_PAYMENT or PETTY_CASH_FEEDING. Please select Contact Source Type = Employee Payment.";
+                    }
+                }
+                
+                // Validate Supplier Payments must use Vendor/Supplier
+                if ($paymentFor === 'SUPPLIER_PAYMENTS') {
+                    if (!in_array($contactType, ['VENDOR', 'SERVICE', 'SUPPLIER', 'SERVICE_PROVIDER', 'CONTRACTOR'])) {
+                        $errors[] = "SUPPLIER_PAYMENTS requires a Vendor/Supplier contact. Please select Contact Source Type = Vendor/Service.";
+                    }
+                }
+                
+                // Validate Owner Payments must use Owner
+                if ($paymentFor === 'OWNER_PAYMENTS') {
+                    if ($contactType !== 'OWNER') {
+                        $errors[] = "OWNER_PAYMENTS requires an Owner contact. Please select Contact Source Type = Owner Payment. (Contact type found: {$contactType})";
+                    }
+                }
+                
+                // Validate Employee Payment must use Employee
+                if ($paymentFor === 'EMPLOYEE_PAYMENT') {
+                    if ($contactType !== 'EMPLOYEE') {
+                        $errors[] = "EMPLOYEE_PAYMENT requires an Employee contact. Please select Contact Source Type = Employee Payment.";
+                    }
+                }
+                
+                // Validate Petty Cash must use Employee
+                if ($paymentFor === 'PETTY_CASH_FEEDING') {
+                    if ($contactType !== 'EMPLOYEE') {
+                        $errors[] = "PETTY_CASH_FEEDING requires an Employee contact. Please select Contact Source Type = Employee Payment.";
+                    }
+                }
+                
+                if (!empty($errors)) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Contact type mismatch with payment type',
+                        'errors' => ['contact_payment_mismatch' => $errors]
+                    ], 422);
+                }
+            }
+        }
+        // ============================================================
+        // END LOGICAL VALIDATION
+        // ============================================================
+
         try {
             DB::beginTransaction();
 
@@ -264,22 +392,64 @@ class PayablesController extends Controller
                 $data['payment_date'] = \Carbon\Carbon::parse($data['payment_date'])->format('Y-m-d');
             }
             
-            // If owner_account_id is provided for OWNER_PAYMENTS, use it as credit_account_id
-            if ($request->payment_for === 'OWNER_PAYMENTS' && $request->owner_account_id) {
-                $data['credit_account_id'] = $request->owner_account_id;
-                Log::info('Using owner account for payment', [
-                    'owner_account_id' => $request->owner_account_id,
-                    'owner_account_name' => $request->owner_account_name
-                ]);
+            // ============================================================
+            // MANUAL ACCOUNT SELECTION (NO AUTO-CREATION)
+            // ============================================================
+            
+            // Validate that required accounts are provided
+            if (!$request->debit_account_id || !$request->credit_account_id) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Debit and Credit accounts are required',
+                    'errors' => [
+                        'debit_account_id' => $request->debit_account_id ? [] : ['Debit account must be selected'],
+                        'credit_account_id' => $request->credit_account_id ? [] : ['Credit account must be selected']
+                    ]
+                ], 422);
             }
-
-            // Map from_account_id and to_account_id to debit_account_id and credit_account_id if provided
-            if ($request->has('from_account_id') && $request->from_account_id) {
-                $data['debit_account_id'] = $request->from_account_id;
+            
+            // Verify both accounts exist and are active
+            $debitAccount = \App\Models\ChartOfAccount::where('id', $request->debit_account_id)
+                ->where('is_active', true)
+                ->first();
+            
+            $creditAccount = \App\Models\ChartOfAccount::where('id', $request->credit_account_id)
+                ->where('is_active', true)
+                ->first();
+            
+            if (!$debitAccount) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Invalid debit account selected',
+                ], 422);
             }
-            if ($request->has('to_account_id') && $request->to_account_id) {
-                $data['credit_account_id'] = $request->to_account_id;
+            
+            if (!$creditAccount) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Invalid credit account selected',
+                ], 422);
             }
+            
+            // Set the account IDs
+            $data['debit_account_id'] = $debitAccount->id;
+            $data['credit_account_id'] = $creditAccount->id;
+            $data['debit_amount'] = $request->amount;
+            $data['credit_amount'] = $request->amount;
+            
+            // Create journal narrative
+            $contactName = $request->contractor_id ? (Contact::find($request->contractor_id)->name ?? 'Unknown') : 'Cash';
+            $data['journal_narrative'] = "Payment to {$contactName} - {$request->payment_for}";
+            if ($request->remarks) {
+                $data['journal_narrative'] .= " | {$request->remarks}";
+            }
+            
+            Log::info('Creating payable with manual account selection', [
+                'debit_account' => $debitAccount->account_code . ' - ' . $debitAccount->account_name,
+                'credit_account' => $creditAccount->account_code . ' - ' . $creditAccount->account_name,
+                'amount' => $request->amount,
+                'contact' => $contactName
+            ]);
             
             // Set default approval_status to DRAFT if not provided
             if (!isset($data['approval_status'])) {
@@ -287,48 +457,39 @@ class PayablesController extends Controller
             }
             
             $payable = Payable::create($data);
-            $payable->load(['contractor', 'property', 'unit', 'creator', 'updater', 'debitAccount', 'creditAccount', 'vendorPayableAccount']);
+            $payable->load(['contractor', 'property', 'unit', 'creator', 'updater', 'debitAccount', 'creditAccount']);
 
             // IMPORTANT: Only create journal entry if payment is APPROVED
             // No financial impact unless approved
-            if ($payable->approval_status === 'APPROVED' && $payable->debit_account_id && $payable->debitAccount) {
+            if ($payable->approval_status === 'APPROVED' && $payable->debit_account_id && $payable->credit_account_id) {
                 try {
-                    $contractorName = $payable->contractor ? $payable->contractor->name : 'Unknown';
+                    $contractorName = $payable->contractor ? $payable->contractor->name : 'Cash Payment';
+                    $narrative = $data['journal_narrative'] ?? "Payment to {$contractorName} - {$payable->voucher_number}";
+                    
                     $journalEntry = $this->accountingService->createJournalEntry(
                         'PAYABLE',
                         $payable->id,
-                        "Payment to {$contractorName} - {$payable->voucher_number}",
+                        $narrative,
                         $payable->payment_date
                     );
 
-                    // Add debit line (expense account)
+                    // Add debit line (manually selected account)
                     $this->accountingService->addJournalEntryLine(
                         $journalEntry,
                         $payable->debitAccount,
                         $payable->amount,
                         0,
-                        "Payment for {$payable->payment_for}"
+                        "Dr: {$payable->debitAccount->account_name}"
                     );
 
-                    // Add credit line - use vendor payable account if exists, otherwise use payment method account
-                    $creditAccount = $payable->vendorPayableAccount ?: $payable->creditAccount;
-                    if (!$creditAccount) {
-                        // Fallback: get payment method account
-                        $branchId = $payable->branch_id;
-                        $creditAccount = $this->accountingService->getAccountForPaymentMethod($payable->payment_type, $branchId);
-                    }
-
-                    if ($creditAccount) {
-                        $this->accountingService->addJournalEntryLine(
-                            $journalEntry,
-                            $creditAccount,
-                            0,
-                            $payable->amount,
-                            $payable->vendorPayableAccount 
-                                ? "Vendor payable - {$contractorName}"
-                                : "Payment via {$payable->payment_type}"
-                        );
-                    }
+                    // Add credit line (manually selected account)
+                    $this->accountingService->addJournalEntryLine(
+                        $journalEntry,
+                        $payable->creditAccount,
+                        0,
+                        $payable->amount,
+                        "Cr: {$payable->creditAccount->account_name}"
+                    );
 
                     // Post journal entry automatically
                     $journalEntry->post();
@@ -341,6 +502,8 @@ class PayablesController extends Controller
                     Log::info('Journal entry created for approved payable', [
                         'payable_id' => $payable->id,
                         'journal_entry_id' => $journalEntry->id,
+                        'debit_account' => $payable->debitAccount->account_code . ' - ' . $payable->debitAccount->account_name,
+                        'credit_account' => $payable->creditAccount->account_code . ' - ' . $payable->creditAccount->account_name,
                         'amount' => $payable->amount
                     ]);
                 } catch (\Exception $jeError) {
@@ -352,8 +515,9 @@ class PayablesController extends Controller
                     ]);
                 }
             } else {
-                Log::warning('Payable created without journal entry - accounts not assigned', [
+                Log::warning('Payable created without journal entry - pending approval or accounts not assigned', [
                     'payable_id' => $payable->id,
+                    'approval_status' => $payable->approval_status,
                     'debit_account_id' => $payable->debit_account_id,
                     'credit_account_id' => $payable->credit_account_id
                 ]);
@@ -361,22 +525,62 @@ class PayablesController extends Controller
 
             // Check if this is a petty cash replenishment
             if ($payable->payment_for === 'PETTY_CASH_FEEDING') {
-                // Get or create main petty cash fund
-                $fund = \App\Models\PettyCashFund::first();
+                // Get fund_id and custodian_id from request or use defaults
+                $fundId = $request->petty_cash_fund_id ?? null;
+                $custodianId = $request->custodian_id ?? auth()->id();
+                
+                // Get or create petty cash fund for this custodian
+                $fund = null;
+                if ($fundId) {
+                    $fund = \App\Models\PettyCashFund::find($fundId);
+                }
+                
                 if (!$fund) {
-                    $fund = \App\Models\PettyCashFund::create([
-                        'fund_name' => 'Main Petty Cash',
-                        'current_balance' => 0,
-                        'initial_amount' => 0,
-                        'status' => 'ACTIVE',
-                        'created_by' => auth()->id()
-                    ]);
+                    // Check if custodian already has a fund
+                    $fund = \App\Models\PettyCashFund::where('custodian_id', $custodianId)
+                        ->where('status', 'ACTIVE')
+                        ->first();
+                    
+                    if (!$fund) {
+                        // Create new fund for this custodian
+                        $custodian = \App\Models\User::find($custodianId);
+                        $custodianName = $custodian ? $custodian->name : 'User-' . $custodianId;
+                        
+                        // Get the GL account that was already created
+                        $glAccount = $payable->debitAccount;
+                        
+                        $fund = \App\Models\PettyCashFund::create([
+                            'fund_name' => 'Petty Cash - ' . $custodianName,
+                            'custodian_id' => $custodianId,
+                            'gl_account_id' => $glAccount ? $glAccount->id : null,
+                            'fund_code' => $glAccount ? 'PC-' . substr($glAccount->account_code, -3) : null,
+                            'current_balance' => 0,
+                            'initial_amount' => $payable->amount,
+                            'max_limit' => 20000.00,
+                            'status' => 'ACTIVE',
+                            'created_by' => auth()->id()
+                        ]);
+                        
+                        Log::info('Created new petty cash fund for custodian', [
+                            'fund_id' => $fund->id,
+                            'custodian' => $custodianName,
+                            'gl_account_id' => $fund->gl_account_id
+                        ]);
+                    }
                 }
 
                 // Create petty cash replenishment
+                $replenishmentNumber = \App\Models\PettyCashReplenishment::generateReplenishmentNumber();
+                
+                Log::info('Generating petty cash replenishment', [
+                    'fund_id' => $fund->id,
+                    'replenishment_number' => $replenishmentNumber,
+                    'amount' => $payable->amount
+                ]);
+                
                 $replenishment = \App\Models\PettyCashReplenishment::create([
                     'fund_id' => $fund->id,
-                    'replenishment_number' => \App\Models\PettyCashReplenishment::generateReplenishmentNumber(),
+                    'replenishment_number' => $replenishmentNumber,
                     'request_date' => $payable->payment_date,
                     'amount' => $payable->amount,
                     'reason' => $payable->remarks ?? 'Replenishment via Payable',
@@ -392,8 +596,10 @@ class PayablesController extends Controller
 
                 \Log::info('Petty cash replenishment created from payable', [
                     'payable_id' => $payable->id,
+                    'fund_id' => $fund->id,
                     'replenishment_id' => $replenishment->id,
-                    'amount' => $payable->amount
+                    'amount' => $payable->amount,
+                    'custodian_id' => $custodianId
                 ]);
             }
 
@@ -886,12 +1092,42 @@ class PayablesController extends Controller
     public function getProperties(): JsonResponse
     {
         try {
-            $properties = Property::with(['units' => function($query) {
+            $user = auth()->user();
+            
+            // Start building query
+            $query = Property::with(['units' => function($query) {
                 $query->select('id', 'property_id', 'unit_number', 'rent_amount');
             }])
-            ->select('id', 'name', 'address', 'city', 'country')
-            ->orderBy('name')
-            ->get();
+            ->select('id', 'name', 'address', 'city', 'country');
+            
+            // Apply city filtering based on user's branch access (matches financial pages logic)
+            if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
+                // Get user's accessible cities through their branches
+                if (!$user->relationLoaded('branches')) {
+                    $user->load('branches.cities');
+                }
+                
+                if ($user->branches && $user->branches->isNotEmpty()) {
+                    // Get all city IDs from user's branches
+                    $accessibleCityIds = $user->branches->flatMap(function($branch) {
+                        return $branch->cities->pluck('id');
+                    })->unique()->filter()->toArray();
+                    
+                    if (!empty($accessibleCityIds)) {
+                        // Filter properties by accessible cities
+                        $query->whereIn('city_id', $accessibleCityIds);
+                    } else {
+                        // User has branches but no cities assigned - return empty result
+                        $query->whereRaw('1 = 0');
+                    }
+                } else {
+                    // User has no branches - return empty result
+                    $query->whereRaw('1 = 0');
+                }
+            }
+            // Super admins see all properties (no filter applied)
+            
+            $properties = $query->orderBy('name')->get();
 
             return response()->json([
                 'success' => true,
@@ -1382,6 +1618,37 @@ class PayablesController extends Controller
             }
 
             DB::beginTransaction();
+
+            // AUTO-ASSIGN debit account if not set (for dynamic payment categories)
+            if (!$payable->debit_account_id && $payable->payment_for) {
+                // Convert payment_for to category name format (e.g., WEEKLY_PURCHASE -> Weekly Purchase)
+                $categoryName = str_replace('_', ' ', $payable->payment_for);
+                $categoryName = ucwords(strtolower($categoryName));
+                
+                // Look up payment category in database
+                $paymentCategory = PaymentCategory::where('name', $categoryName)
+                    ->where('is_active', true)
+                    ->first();
+                
+                if ($paymentCategory) {
+                    // Get the mapped account for this category
+                    $mappedAccount = $paymentCategory->getMappedAccount($payable->branch_id);
+                    if ($mappedAccount) {
+                        $payable->update(['debit_account_id' => $mappedAccount->id]);
+                        Log::info('Auto-assigned debit account for payment category', [
+                            'payable_id' => $payable->id,
+                            'category' => $categoryName,
+                            'account' => $mappedAccount->account_code . ' - ' . $mappedAccount->account_name
+                        ]);
+                    } else {
+                        Log::warning('Payment category found but no mapped account', [
+                            'payable_id' => $payable->id,
+                            'category' => $categoryName,
+                            'account_code' => $paymentCategory->account_code
+                        ]);
+                    }
+                }
+            }
 
             $payable->approve(auth()->id(), $request->remarks ?? 'Approved via mark as paid');
             $payable->load(['contractor', 'debitAccount', 'creditAccount', 'vendorPayableAccount']);
@@ -1963,5 +2230,655 @@ class PayablesController extends Controller
                 'error' => $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Fix payment_for field for payables created from issued cheques
+     * This will update payables that have the wrong payment_for value
+     */
+    public function fixIssuedChequePaymentFor(Request $request): JsonResponse
+    {
+        try {
+            // Get all payables that are linked to issued cheques
+            $payables = Payable::whereNotNull('cheque_id')
+                ->where('payment_type', 'CHEQUE')
+                ->get();
+            
+            $updated = 0;
+            $errors = [];
+            
+            foreach ($payables as $payable) {
+                try {
+                    // Get the associated cheque
+                    $cheque = \App\Models\Cheque::find($payable->cheque_id);
+                    
+                    if ($cheque && $cheque->cheque_type === 'issued') {
+                        // Try to get payment_for from multiple sources
+                        $metadata = $cheque->metadata ?? [];
+                        $paymentFor = $metadata['payment_for'] ?? $cheque->payment_for ?? null;
+                        
+                        \Log::info('Checking payable for update', [
+                            'payable_id' => $payable->id,
+                            'cheque_id' => $cheque->id,
+                            'cheque_number' => $cheque->cheque_number,
+                            'current_payment_for' => $payable->payment_for,
+                            'cheque_payment_for' => $cheque->payment_for,
+                            'metadata_payment_for' => $metadata['payment_for'] ?? null,
+                            'resolved_payment_for' => $paymentFor
+                        ]);
+                        
+                        if ($paymentFor) {
+                            // Check if it's already in the correct format (e.g., REFUND_TO_CUSTOMER)
+                            $validEnums = [
+                                'GENERAL',
+                                'BUILDING_EXPENSES',
+                                'OFFICE_EXPENSES',
+                                'ADVANCE_PAYMENT',
+                                'BANK_DEPOSIT',
+                                'OWNER_PAYMENTS',
+                                'PETTY_CASH_FEEDING',
+                                'REFUND_TO_CUSTOMER',
+                                'DEBT_NOTE_ADJUSTMENT',
+                                'ADJUSTMENT',
+                                'SUPPLIER_PAYMENTS',
+                                'CASH_FEEDING',
+                                'CASH_TRANSFER',
+                            ];
+                            
+                            $mappedValue = null;
+                            
+                            // If it's already a valid enum, use it directly
+                            if (in_array($paymentFor, $validEnums)) {
+                                $mappedValue = $paymentFor;
+                            } else {
+                                // Otherwise, try to map it
+                                $normalizedCategory = ucwords(strtolower($paymentFor));
+                                $map = [
+                                    'General' => 'GENERAL',
+                                    'Building Expenses' => 'BUILDING_EXPENSES',
+                                    'Office Expenses' => 'OFFICE_EXPENSES',
+                                    'Advance Payment' => 'ADVANCE_PAYMENT',
+                                    'Bank Deposit' => 'BANK_DEPOSIT',
+                                    'Owner Payments' => 'OWNER_PAYMENTS',
+                                    'Petty Cash Feeding' => 'PETTY_CASH_FEEDING',
+                                    'Refund To Customer' => 'REFUND_TO_CUSTOMER',
+                                    'Debt Note Adjustment' => 'DEBT_NOTE_ADJUSTMENT',
+                                    'Adjustment' => 'ADJUSTMENT',
+                                    'Supplier Payments' => 'SUPPLIER_PAYMENTS',
+                                    'Cash Feeding' => 'CASH_FEEDING',
+                                    'Cash Transfer' => 'CASH_TRANSFER',
+                                ];
+                                
+                                $mappedValue = $map[$normalizedCategory] ?? null;
+                            }
+                            
+                            if ($mappedValue && $mappedValue !== $payable->payment_for) {
+                                $oldValue = $payable->payment_for;
+                                $payable->payment_for = $mappedValue;
+                                $payable->save();
+                                
+                                $updated++;
+                                
+                                \Log::info('Fixed payment_for for payable', [
+                                    'payable_id' => $payable->id,
+                                    'voucher_number' => $payable->voucher_number,
+                                    'cheque_number' => $cheque->cheque_number,
+                                    'old_value' => $oldValue,
+                                    'new_value' => $mappedValue,
+                                    'from_cheque' => $paymentFor
+                                ]);
+                            }
+                        }
+                    }
+                } catch (\Exception $e) {
+                    $errors[] = [
+                        'payable_id' => $payable->id,
+                        'error' => $e->getMessage()
+                    ];
+                    
+                    \Log::error('Error fixing payable', [
+                        'payable_id' => $payable->id,
+                        'error' => $e->getMessage()
+                    ]);
+                }
+            }
+            
+            return response()->json([
+                'success' => true,
+                'message' => "Fixed payment_for for {$updated} payables",
+                'updated' => $updated,
+                'total_checked' => $payables->count(),
+                'errors' => $errors
+            ]);
+            
+        } catch (\Exception $e) {
+            \Log::error('Error fixing issued cheque payment_for', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to fix payment_for: ' . $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Get payables report with filters
+     */
+    public function reports(Request $request): JsonResponse
+    {
+        try {
+            $user = auth()->user();
+            
+            // Fetch from Payables table
+            $payablesQuery = Payable::with(['contractor', 'property', 'unit', 'creator', 'updater', 'approver']);
+            
+            // Apply branch filtering
+            $this->applyBranchFilter($payablesQuery, $request, $user);
+
+            // Apply filters
+            if ($request->has('status') && $request->status !== 'ALL') {
+                $payablesQuery->where('status', $request->status);
+            }
+
+            if ($request->has('payment_type') && $request->payment_type !== 'ALL') {
+                $payablesQuery->where('payment_type', $request->payment_type);
+            }
+
+            if ($request->has('payment_for') && $request->payment_for !== 'ALL') {
+                $payablesQuery->where('payment_for', $request->payment_for);
+            }
+
+            if ($request->has('contractor_id')) {
+                $payablesQuery->where('contractor_id', $request->contractor_id);
+            }
+
+            if ($request->has('property_id')) {
+                $payablesQuery->where('property_id', $request->property_id);
+            }
+
+            if ($request->has('search')) {
+                $search = $request->search;
+                $payablesQuery->where(function($q) use ($search) {
+                    $q->where('voucher_number', 'like', "%{$search}%")
+                      ->orWhere('receipt_number', 'like', "%{$search}%")
+                      ->orWhere('remarks', 'like', "%{$search}%")
+                      ->orWhere('pay_to', 'like', "%{$search}%")
+                      ->orWhere('cheque_number', 'like', "%{$search}%")
+                      ->orWhere('invoice_number', 'like', "%{$search}%")
+                      ->orWhereHas('contractor', function($subQ) use ($search) {
+                          $subQ->where('name', 'like', "%{$search}%");
+                      })
+                      ->orWhereHas('property', function($subQ) use ($search) {
+                          $subQ->where('name', 'like', "%{$search}%");
+                      });
+                });
+            }
+
+            // Date range filter
+            if ($request->has('start_date') && $request->has('end_date')) {
+                $payablesQuery->whereBetween('payment_date', [$request->start_date, $request->end_date]);
+            } elseif ($request->has('start_date')) {
+                $payablesQuery->where('payment_date', '>=', $request->start_date);
+            } elseif ($request->has('end_date')) {
+                $payablesQuery->where('payment_date', '<=', $request->end_date);
+            }
+
+            $payables = $payablesQuery->orderBy('payment_date', 'desc')->orderBy('created_at', 'desc')->get();
+
+            // Transform data
+            $reportData = $payables->map(function($payable) {
+                $payeeName = $payable->contractor ? $payable->contractor->name : ($payable->pay_to ?? 'Unknown');
+                
+                return [
+                    'id' => $payable->id,
+                    'voucher_number' => $payable->voucher_number ?? 'N/A',
+                    'receipt_number' => $payable->receipt_number ?? 'N/A',
+                    'payment_date' => $payable->payment_date,
+                    'contractor_name' => $payeeName,
+                    'property_name' => $payable->property ? $payable->property->name : 'N/A',
+                    'unit_number' => $payable->unit ? $payable->unit->unit_number : 'N/A',
+                    'amount' => number_format($payable->amount, 2),
+                    'payment_type' => $payable->payment_type,
+                    'cheque_number' => $payable->cheque_number ?? 'N/A',
+                    'invoice_number' => $payable->invoice_number ?? 'N/A',
+                    'payment_for' => $payable->payment_for,
+                    'status' => $payable->status,
+                    'remarks' => $payable->remarks ?? '',
+                    'created_by' => $payable->creator ? $payable->creator->name : 'N/A',
+                    'approved_by' => $payable->approver ? $payable->approver->name : 'N/A',
+                    'created_at' => $payable->created_at->format('Y-m-d H:i:s'),
+                ];
+            });
+
+            // Calculate summary
+            $summary = [
+                'total_count' => $reportData->count(),
+                'total_amount' => $payables->sum('amount'),
+                'pending_count' => $payables->where('status', 'PENDING')->count(),
+                'pending_amount' => $payables->where('status', 'PENDING')->sum('amount'),
+                'paid_count' => $payables->where('status', 'PAID')->count(),
+                'paid_amount' => $payables->where('status', 'PAID')->sum('amount'),
+                'approved_count' => $payables->where('status', 'APPROVED')->count(),
+                'approved_amount' => $payables->where('status', 'APPROVED')->sum('amount'),
+            ];
+
+            return response()->json([
+                'success' => true,
+                'data' => $reportData,
+                'summary' => $summary,
+                'filters' => $request->all()
+            ]);
+
+        } catch (\Exception $e) {
+            \Log::error('Payables report error', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to generate payables report',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Export payables report to Excel/CSV
+     */
+    public function exportExcel(Request $request)
+    {
+        try {
+            // Get report data
+            $response = $this->reports($request);
+            $data = json_decode($response->getContent(), true);
+
+            if (!$data['success']) {
+                return response()->json($data, 500);
+            }
+
+            $reportData = $data['data'];
+            
+            if (empty($reportData)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'No data to export'
+                ], 404);
+            }
+
+            // Generate CSV
+            $filename = 'payables_report_' . now()->format('Y-m-d_His') . '.csv';
+            
+            $headers = [
+                'Content-Type' => 'text/csv; charset=utf-8',
+                'Content-Disposition' => 'attachment; filename="' . $filename . '"',
+                'Pragma' => 'no-cache',
+                'Expires' => '0'
+            ];
+
+            $callback = function() use ($reportData, $data) {
+                $output = fopen('php://output', 'w');
+                
+                // Add BOM for UTF-8 Excel compatibility
+                fprintf($output, chr(0xEF) . chr(0xBB) . chr(0xBF));
+
+                // Write header row
+                $headerRow = [
+                    'ID',
+                    'Voucher Number',
+                    'Receipt Number',
+                    'Payment Date',
+                    'Contractor/Payee',
+                    'Property',
+                    'Unit',
+                    'Amount',
+                    'Payment Type',
+                    'Cheque Number',
+                    'Invoice Number',
+                    'Payment For',
+                    'Status',
+                    'Remarks',
+                    'Created By',
+                    'Approved By',
+                    'Created At'
+                ];
+                fputcsv($output, $headerRow);
+
+                // Write data rows
+                foreach ($reportData as $row) {
+                    fputcsv($output, [
+                        $row['id'],
+                        $row['voucher_number'],
+                        $row['receipt_number'],
+                        $row['payment_date'],
+                        $row['contractor_name'],
+                        $row['property_name'],
+                        $row['unit_number'],
+                        $row['amount'],
+                        $row['payment_type'],
+                        $row['cheque_number'],
+                        $row['invoice_number'],
+                        $row['payment_for'],
+                        $row['status'],
+                        $row['remarks'],
+                        $row['created_by'],
+                        $row['approved_by'],
+                        $row['created_at']
+                    ]);
+                }
+
+                // Add summary section
+                if (isset($data['summary'])) {
+                    $summary = $data['summary'];
+                    fputcsv($output, []); // Empty row
+                    fputcsv($output, ['SUMMARY']);
+                    fputcsv($output, ['Total Records', $summary['total_count']]);
+                    fputcsv($output, ['Total Amount', number_format($summary['total_amount'], 2)]);
+                    fputcsv($output, ['Pending Count', $summary['pending_count']]);
+                    fputcsv($output, ['Pending Amount', number_format($summary['pending_amount'], 2)]);
+                    fputcsv($output, ['Paid Count', $summary['paid_count']]);
+                    fputcsv($output, ['Paid Amount', number_format($summary['paid_amount'], 2)]);
+                    fputcsv($output, ['Approved Count', $summary['approved_count']]);
+                    fputcsv($output, ['Approved Amount', number_format($summary['approved_amount'], 2)]);
+                }
+
+                fclose($output);
+            };
+
+            return response()->stream($callback, 200, $headers);
+
+        } catch (\Exception $e) {
+            \Log::error('Export payables Excel error', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to export report',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Export payables report to PDF
+     */
+    public function exportPDF(Request $request)
+    {
+        try {
+            // Get report data
+            $response = $this->reports($request);
+            $data = json_decode($response->getContent(), true);
+
+            if (!$data['success']) {
+                return response()->json($data, 500);
+            }
+
+            $reportData = $data['data'];
+            $summary = $data['summary'] ?? [];
+            
+            if (empty($reportData)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'No data to export'
+                ], 404);
+            }
+
+            // Generate HTML for PDF
+            $html = $this->generatePayablesPDFHTML($reportData, $summary, $request->all());
+
+            // Generate PDF using dompdf
+            $options = new \Dompdf\Options();
+            $options->set('isHtml5ParserEnabled', true);
+            $options->set('isPhpEnabled', true);
+            $options->set('defaultFont', 'Arial');
+            
+            $dompdf = new \Dompdf\Dompdf($options);
+            $dompdf->loadHtml($html);
+            $dompdf->setPaper('A4', 'landscape');
+            $dompdf->render();
+
+            $filename = 'payables_report_' . now()->format('Y-m-d_His') . '.pdf';
+            
+            return response($dompdf->output(), 200)
+                ->header('Content-Type', 'application/pdf')
+                ->header('Content-Disposition', 'attachment; filename="' . $filename . '"');
+
+        } catch (\Exception $e) {
+            \Log::error('Export payables PDF error', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to export PDF',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Generate HTML for PDF report
+     */
+    private function generatePayablesPDFHTML($reportData, $summary, $filters)
+    {
+        $totalAmount = $summary['total_amount'] ?? 0;
+        $totalCount = $summary['total_count'] ?? 0;
+        
+        $filterText = '';
+        if (isset($filters['start_date']) && isset($filters['end_date'])) {
+            $filterText .= "Date Range: {$filters['start_date']} to {$filters['end_date']}<br>";
+        }
+        if (isset($filters['status']) && $filters['status'] !== 'ALL') {
+            $filterText .= "Status: {$filters['status']}<br>";
+        }
+        if (isset($filters['payment_type']) && $filters['payment_type'] !== 'ALL') {
+            $filterText .= "Payment Type: {$filters['payment_type']}<br>";
+        }
+        if (isset($filters['payment_for']) && $filters['payment_for'] !== 'ALL') {
+            $filterText .= "Payment For: {$filters['payment_for']}<br>";
+        }
+
+        $html = '
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <style>
+                body {
+                    font-family: Arial, sans-serif;
+                    font-size: 10px;
+                    margin: 20px;
+                }
+                .header {
+                    text-align: center;
+                    margin-bottom: 20px;
+                    border-bottom: 2px solid #333;
+                    padding-bottom: 10px;
+                }
+                .header h1 {
+                    margin: 0;
+                    font-size: 18px;
+                    color: #333;
+                }
+                .header .subtitle {
+                    font-size: 11px;
+                    color: #666;
+                    margin-top: 5px;
+                }
+                .filters {
+                    margin-bottom: 15px;
+                    padding: 10px;
+                    background-color: #f5f5f5;
+                    border-radius: 4px;
+                }
+                .filters strong {
+                    display: block;
+                    margin-bottom: 5px;
+                }
+                table {
+                    width: 100%;
+                    border-collapse: collapse;
+                    margin-bottom: 20px;
+                }
+                th {
+                    background-color: #4a5568;
+                    color: white;
+                    padding: 8px 5px;
+                    text-align: left;
+                    font-size: 9px;
+                    font-weight: bold;
+                    border: 1px solid #2d3748;
+                }
+                td {
+                    padding: 6px 5px;
+                    border: 1px solid #e2e8f0;
+                    font-size: 9px;
+                }
+                tr:nth-child(even) {
+                    background-color: #f7fafc;
+                }
+                .summary {
+                    margin-top: 20px;
+                    padding: 15px;
+                    background-color: #edf2f7;
+                    border-radius: 4px;
+                }
+                .summary h3 {
+                    margin: 0 0 10px 0;
+                    font-size: 12px;
+                }
+                .summary-grid {
+                    display: table;
+                    width: 100%;
+                }
+                .summary-row {
+                    display: table-row;
+                }
+                .summary-label {
+                    display: table-cell;
+                    padding: 5px;
+                    font-weight: bold;
+                    width: 40%;
+                }
+                .summary-value {
+                    display: table-cell;
+                    padding: 5px;
+                    text-align: right;
+                }
+                .footer {
+                    margin-top: 30px;
+                    text-align: center;
+                    font-size: 9px;
+                    color: #666;
+                    border-top: 1px solid #ccc;
+                    padding-top: 10px;
+                }
+                .status-pending { color: #d97706; font-weight: bold; }
+                .status-paid { color: #059669; font-weight: bold; }
+                .status-approved { color: #2563eb; font-weight: bold; }
+            </style>
+        </head>
+        <body>
+            <div class="header">
+                <h1>Payables Report</h1>
+                <div class="subtitle">Generated on ' . now()->format('d M Y, h:i A') . '</div>
+            </div>';
+
+        if ($filterText) {
+            $html .= '<div class="filters"><strong>Applied Filters:</strong>' . $filterText . '</div>';
+        }
+
+        $html .= '
+            <table>
+                <thead>
+                    <tr>
+                        <th style="width: 5%;">ID</th>
+                        <th style="width: 8%;">Voucher #</th>
+                        <th style="width: 7%;">Date</th>
+                        <th style="width: 12%;">Contractor</th>
+                        <th style="width: 10%;">Property</th>
+                        <th style="width: 8%;">Amount</th>
+                        <th style="width: 7%;">Type</th>
+                        <th style="width: 8%;">Cheque #</th>
+                        <th style="width: 10%;">Payment For</th>
+                        <th style="width: 7%;">Status</th>
+                        <th style="width: 12%;">Remarks</th>
+                    </tr>
+                </thead>
+                <tbody>';
+
+        foreach ($reportData as $row) {
+            $statusClass = 'status-' . strtolower($row['status']);
+            $html .= '
+                    <tr>
+                        <td>' . htmlspecialchars($row['id']) . '</td>
+                        <td>' . htmlspecialchars($row['voucher_number']) . '</td>
+                        <td>' . htmlspecialchars($row['payment_date']) . '</td>
+                        <td>' . htmlspecialchars($row['contractor_name']) . '</td>
+                        <td>' . htmlspecialchars($row['property_name']) . '</td>
+                        <td style="text-align: right;">' . htmlspecialchars($row['amount']) . '</td>
+                        <td>' . htmlspecialchars($row['payment_type']) . '</td>
+                        <td>' . htmlspecialchars($row['cheque_number']) . '</td>
+                        <td>' . htmlspecialchars(str_replace('_', ' ', $row['payment_for'])) . '</td>
+                        <td class="' . $statusClass . '">' . htmlspecialchars($row['status']) . '</td>
+                        <td>' . htmlspecialchars(substr($row['remarks'], 0, 50)) . '</td>
+                    </tr>';
+        }
+
+        $html .= '
+                </tbody>
+            </table>
+
+            <div class="summary">
+                <h3>Summary</h3>
+                <div class="summary-grid">
+                    <div class="summary-row">
+                        <div class="summary-label">Total Records:</div>
+                        <div class="summary-value">' . number_format($summary['total_count']) . '</div>
+                    </div>
+                    <div class="summary-row">
+                        <div class="summary-label">Total Amount:</div>
+                        <div class="summary-value">AED ' . number_format($summary['total_amount'], 2) . '</div>
+                    </div>
+                    <div class="summary-row">
+                        <div class="summary-label">Pending Count:</div>
+                        <div class="summary-value">' . number_format($summary['pending_count']) . '</div>
+                    </div>
+                    <div class="summary-row">
+                        <div class="summary-label">Pending Amount:</div>
+                        <div class="summary-value">AED ' . number_format($summary['pending_amount'], 2) . '</div>
+                    </div>
+                    <div class="summary-row">
+                        <div class="summary-label">Paid Count:</div>
+                        <div class="summary-value">' . number_format($summary['paid_count']) . '</div>
+                    </div>
+                    <div class="summary-row">
+                        <div class="summary-label">Paid Amount:</div>
+                        <div class="summary-value">AED ' . number_format($summary['paid_amount'], 2) . '</div>
+                    </div>
+                    <div class="summary-row">
+                        <div class="summary-label">Approved Count:</div>
+                        <div class="summary-value">' . number_format($summary['approved_count']) . '</div>
+                    </div>
+                    <div class="summary-row">
+                        <div class="summary-label">Approved Amount:</div>
+                        <div class="summary-value">AED ' . number_format($summary['approved_amount'], 2) . '</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="footer">
+                <p>This is a system generated report from Property Management System</p>
+            </div>
+        </body>
+        </html>';
+
+        return $html;
     }
 }

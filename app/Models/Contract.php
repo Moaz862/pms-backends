@@ -55,6 +55,7 @@ class Contract extends Model
         'cheque_details',
         'notes',
         'contract_type',
+        'unit_mode',
         'renewal_type',
         'original_contract_id',
         'status',
@@ -198,6 +199,14 @@ class Contract extends Model
     public function cheques(): HasMany
     {
         return $this->hasMany(Cheque::class, 'contract_id');
+    }
+
+    /**
+     * Get the units attached to this contract (primary + secondary)
+     */
+    public function contractUnits(): HasMany
+    {
+        return $this->hasMany(ContractUnit::class, 'contract_id');
     }
 
     /**

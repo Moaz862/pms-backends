@@ -455,12 +455,9 @@ class AccountingService
                 $results['reversal'] = $originalVoucher;
             }
             
-            // Create penalty entry if enabled
-            $penaltyConfig = config('accounting.bounce_penalty');
-            if ($penaltyConfig['enabled'] && $penaltyConfig['amount'] > 0) {
-                $penaltyVoucher = $this->createPenaltyVoucher($cheque, $penaltyConfig['amount'], $bounceReason);
-                $results['penalty'] = $penaltyVoucher;
-            }
+            // ⚠️ REMOVED AUTO-POSTING OF PENALTY FEE
+            // Penalty fees must now be manually added via New Receipt Voucher in /finance/receipts
+            // This ensures proper control and approval workflow for penalty charges
             
             DB::commit();
             
@@ -468,7 +465,7 @@ class AccountingService
                 'cheque_id' => $cheque->id,
                 'reason' => $bounceReason,
                 'reversal_created' => isset($results['reversal']),
-                'penalty_created' => isset($results['penalty'])
+                'penalty_created' => false // No longer auto-creating penalties
             ]);
             
             return $results;

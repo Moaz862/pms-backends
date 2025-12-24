@@ -32,6 +32,7 @@ class Cheque extends Model
         'pay_to',
         'replaced',
         'contract_id',
+        'contract_unit_id',
         'contract_reference',
         'property_id',
         'property_name',

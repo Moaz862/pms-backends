@@ -17,6 +17,7 @@ class FinancialVoucher extends Model
         'receipt_source_type',
         'voucher_date',
         'contract_id',
+        'contract_unit_id',
         'is_contract_linked',
         'contract_fee_item_id',
         'tenant_id',

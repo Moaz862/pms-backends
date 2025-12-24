@@ -18,7 +18,9 @@ class Contact extends Model
     protected $fillable = [
         'id',
         'name',
+        'company_name',
         'email',
+        'company_email',
         'phone',
         'secondary_phone',
         'type',
@@ -38,6 +40,7 @@ class Contact extends Model
         'number_of_children',
         'id_number',
         'address',
+        'company_address',
         'city',
         'city_id',
         'country',
