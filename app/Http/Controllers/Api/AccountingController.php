@@ -63,7 +63,58 @@ class AccountingController extends Controller
     }
 
     /**
-     * Helper method to apply branch filtering
+     * Helper method to apply city/branch filtering for financial records
+     * Supports both direct branch_id and property-based city filtering for consistency
+     */
+    private function applyCityOrBranchFilter($query, $request, $user = null, $table = 'financial_vouchers')
+    {
+        if (!$user) {
+            $user = auth()->user();
+        }
+        
+        if (!$user) {
+            return $query;
+        }
+        
+        // Super admins see all records
+        if ($user->isSuperAdmin()) {
+            return $query;
+        }
+        
+        // Get user's accessible city IDs for property-based filtering
+        $accessibleCityIds = $user->getAccessibleCityIds();
+        
+        if (empty($accessibleCityIds)) {
+            // User has no city access - show only records without property/contract assignment
+            $query->whereNull($table === 'financial_vouchers' ? 'contract_id' : 'property_id');
+            return $query;
+        }
+        
+        // Filter by:
+        // 1. Contract's property's city (for vouchers with contracts)
+        // 2. OR records without contract assignment
+        $query->where(function($q) use ($accessibleCityIds, $table) {
+            if ($table === 'financial_vouchers') {
+                // For financial vouchers - check through contract → property → city
+                $q->whereHas('contract.property', function($pq) use ($accessibleCityIds) {
+                    $pq->whereIn('city_id', $accessibleCityIds);
+                })
+                ->orWhereNull('contract_id');
+            } else {
+                // For other tables with direct property relationship
+                $q->whereHas('property', function($pq) use ($accessibleCityIds) {
+                    $pq->whereIn('city_id', $accessibleCityIds);
+                })
+                ->orWhereNull('property_id');
+            }
+        });
+        
+        return $query;
+    }
+
+    /**
+     * Helper method to apply branch filtering (for branch-specific entities like ChartOfAccounts)
+     * Only use this for entities that ONLY have branch_id without property relationships
      */
     private function applyBranchFilter($query, $request, $user = null)
     {
@@ -75,23 +126,44 @@ class AccountingController extends Controller
         if ($request->has('branch_id')) {
             $branchId = $request->branch_id;
             if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
-                if (!$user->hasAccessToBranch($branchId)) {
-                    // User doesn't have access to this branch, return empty
-                    $query->whereRaw('1 = 0');
-                    return $query;
+                // Check if user has access to requested branch through their cities
+                $accessibleCityIds = $user->getAccessibleCityIds();
+                if (!empty($accessibleCityIds)) {
+                    // Get branches for user's cities
+                    $cityBranches = \App\Models\City::whereIn('id', $accessibleCityIds)
+                        ->pluck('branch_id')
+                        ->unique()
+                        ->toArray();
+                    
+                    if (!in_array($branchId, $cityBranches)) {
+                        // User doesn't have access to this branch, return empty
+                        $query->whereRaw('1 = 0');
+                        return $query;
+                    }
                 }
             }
             $query->where('branch_id', $branchId);
             return $query;
         }
         
-        // Otherwise, filter by user's accessible branches
+        // Otherwise, filter by branches of user's accessible cities
         if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
-            $accessibleBranchIds = $user->getAccessibleBranchIds();
-            if (empty($accessibleBranchIds)) {
+            $accessibleCityIds = $user->getAccessibleCityIds();
+            if (empty($accessibleCityIds)) {
                 $query->whereRaw('1 = 0');
             } else {
-                $query->whereIn('branch_id', $accessibleBranchIds);
+                // Get branches for user's cities
+                $cityBranches = \App\Models\City::whereIn('id', $accessibleCityIds)
+                    ->pluck('branch_id')
+                    ->unique()
+                    ->filter()
+                    ->toArray();
+                
+                if (empty($cityBranches)) {
+                    $query->whereRaw('1 = 0');
+                } else {
+                    $query->whereIn('branch_id', $cityBranches);
+                }
             }
         }
         
@@ -530,8 +602,8 @@ class AccountingController extends Controller
                 'createdBy'
             ]);
 
-            // Apply branch filtering
-            $this->applyBranchFilter($query, $request, $user);
+            // Apply city/branch filtering (consistent with other modules)
+            $this->applyCityOrBranchFilter($query, $request, $user, 'financial_vouchers');
 
             // OPTIMIZED: Apply owner filtering for Owner users
             if ($user && $user instanceof \App\Models\User) {
