@@ -27,9 +27,10 @@ class PayablesController extends Controller
     }
     
     /**
-     * Helper method to apply branch filtering
+     * Helper method to apply city-based filtering (standardized across all modules)
+     * This ensures consistent data access based on user's assigned cities
      */
-    private function applyBranchFilter($query, $request, $user = null)
+    private function applyCityFilter($query, $request, $user = null)
     {
         if (!$user) {
             $user = auth()->user();
@@ -39,26 +40,38 @@ class PayablesController extends Controller
             return $query;
         }
         
-        // Super admins see all branches
+        // Super admins see all records
         if ($user->isSuperAdmin()) {
             return $query;
         }
         
-        // Get user's accessible branch IDs
-        $accessibleBranchIds = $user->getAccessibleBranchIds();
+        // Get user's accessible city IDs (consistent with Properties, Contracts, Cheques)
+        $accessibleCityIds = $user->getAccessibleCityIds();
         
-        if (empty($accessibleBranchIds)) {
-            // User has no branch access, show records without branch assignment
-            $query->whereNull('branch_id');
+        if (empty($accessibleCityIds)) {
+            // User has no city access, show only records without property assignment
+            $query->whereNull('property_id');
         } else {
-            // Filter by accessible branches OR NULL (unassigned to any branch)
-            $query->where(function($q) use ($accessibleBranchIds) {
-                $q->whereIn('branch_id', $accessibleBranchIds)
-                  ->orWhereNull('branch_id');
+            // Filter by property's city OR NULL (unassigned to any property)
+            $query->where(function($q) use ($accessibleCityIds) {
+                $q->whereHas('property', function($pq) use ($accessibleCityIds) {
+                    $pq->whereIn('city_id', $accessibleCityIds);
+                })
+                ->orWhereNull('property_id');
             });
         }
         
         return $query;
+    }
+    
+    /**
+     * @deprecated Use applyCityFilter() instead for consistency
+     * Kept for backward compatibility, redirects to applyCityFilter
+     */
+    private function applyBranchFilter($query, $request, $user = null)
+    {
+        // Redirect to new city-based filtering for consistency
+        return $this->applyCityFilter($query, $request, $user);
     }
     
     /**
@@ -1100,29 +1113,16 @@ class PayablesController extends Controller
             }])
             ->select('id', 'name', 'address', 'city', 'country');
             
-            // Apply city filtering based on user's branch access (matches financial pages logic)
+            // Apply city filtering (consistent with PropertyController)
             if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
-                // Get user's accessible cities through their branches
-                if (!$user->relationLoaded('branches')) {
-                    $user->load('branches.cities');
-                }
+                $accessibleCityIds = $user->getAccessibleCityIds();
                 
-                if ($user->branches && $user->branches->isNotEmpty()) {
-                    // Get all city IDs from user's branches
-                    $accessibleCityIds = $user->branches->flatMap(function($branch) {
-                        return $branch->cities->pluck('id');
-                    })->unique()->filter()->toArray();
-                    
-                    if (!empty($accessibleCityIds)) {
-                        // Filter properties by accessible cities
-                        $query->whereIn('city_id', $accessibleCityIds);
-                    } else {
-                        // User has branches but no cities assigned - return empty result
-                        $query->whereRaw('1 = 0');
-                    }
-                } else {
-                    // User has no branches - return empty result
+                if (empty($accessibleCityIds)) {
+                    // User has no cities assigned - return empty result
                     $query->whereRaw('1 = 0');
+                } else {
+                    // Filter properties by accessible cities
+                    $query->whereIn('city_id', $accessibleCityIds);
                 }
             }
             // Super admins see all properties (no filter applied)

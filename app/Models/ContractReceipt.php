@@ -47,7 +47,8 @@ class ContractReceipt extends Model
         
         // Use API route to serve PDF files (avoids conflicts with storage directory)
         // This route is accessible at /api/receipts/{filename}
-        $baseUrl = env('APP_URL', 'http://localhost:8000');
+        // Use config() instead of env() to respect cached configuration
+        $baseUrl = config('app.url', 'http://localhost:8000');
         
         // Ensure port 8000 is included if using localhost
         if (strpos($baseUrl, 'localhost') !== false && strpos($baseUrl, ':8000') === false) {
