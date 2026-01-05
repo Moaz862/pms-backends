@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Http\Controllers\API;
+namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Contract;
@@ -8,7 +8,9 @@ use App\Models\Cheque;
 use App\Models\ContractUnit;
 use App\Models\Unit;
 use App\Models\Payment;
+use App\Models\Property;
 use App\Services\AccountingService;
+use App\Services\OwnerAccountService;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
@@ -20,10 +22,12 @@ use Dompdf\Options;
 class ContractController extends Controller
 {
     protected $accountingService;
+    protected $ownerAccountService;
 
-    public function __construct(AccountingService $accountingService)
+    public function __construct(AccountingService $accountingService, OwnerAccountService $ownerAccountService)
     {
         $this->accountingService = $accountingService;
+        $this->ownerAccountService = $ownerAccountService;
     }
     /**
      * Display a listing of contracts
@@ -111,8 +115,65 @@ class ContractController extends Controller
                     $q->where('contract_id', 'like', "%{$search}%")
                       ->orWhere('tenant_name', 'like', "%{$search}%")
                       ->orWhere('property_name', 'like', "%{$search}%")
-                      ->orWhere('reference', 'like', "%{$search}%");
+                      ->orWhere('reference', 'like', "%{$search}%")
+                      ->orWhere('unit_number', 'like', "%{$search}%")
+                      ->orWhereHas('property', function($pq) use ($search) {
+                          $pq->where('city', 'like', "%{$search}%")
+                             ->orWhere('country', 'like', "%{$search}%");
+                      });
                 });
+            }
+
+            // Individual field filters for more precise searching
+            if ($request->has('reference') && $request->reference) {
+                $query->where(function($q) use ($request) {
+                    $q->where('reference', 'like', "%{$request->reference}%")
+                      ->orWhere('contract_id', 'like', "%{$request->reference}%")
+                      ->orWhere('tenant_name', 'like', "%{$request->reference}%");
+                });
+            }
+
+            if ($request->has('property') && $request->property) {
+                $query->where('property_name', 'like', "%{$request->property}%");
+            }
+
+            if ($request->has('unit') && $request->unit) {
+                $query->where('unit_number', 'like', "%{$request->unit}%");
+            }
+
+            if ($request->has('tenant') && $request->tenant) {
+                $query->where('tenant_name', 'like', "%{$request->tenant}%");
+            }
+
+            if ($request->has('owner') && $request->owner) {
+                $query->where('property_owner', 'like', "%{$request->owner}%");
+            }
+
+            if ($request->has('branch') && $request->branch) {
+                $query->whereHas('property', function($q) use ($request) {
+                    $q->whereHas('cityRelation', function($cq) use ($request) {
+                        $cq->whereHas('branch', function($bq) use ($request) {
+                            $bq->where('name', 'like', "%{$request->branch}%");
+                        });
+                    });
+                });
+            }
+
+            if ($request->has('city') && $request->city) {
+                $query->whereHas('property', function($q) use ($request) {
+                    $q->where('city', 'like', "%{$request->city}%");
+                });
+            }
+
+            if ($request->has('country') && $request->country) {
+                $query->whereHas('property', function($q) use ($request) {
+                    $q->where('country', 'like', "%{$request->country}%");
+                });
+            }
+
+            // Payment type filter
+            if ($request->has('payment_type') && $request->payment_type && $request->payment_type !== 'ALL') {
+                $query->where('payment_frequency', $request->payment_type);
             }
 
             // Date range filter for contract start date
@@ -138,23 +199,95 @@ class ContractController extends Controller
 
             // Pagination with eager loading to prevent N+1 queries
             $perPage = $request->get('per_page', 15);
+            
+            // Support fetching all contracts (for dropdowns, etc.)
+            if ($request->has('all') && $request->get('all') == 'true') {
+                $perPage = 10000; // Set a very high limit
+            }
+            
+            // Ensure per_page doesn't exceed reasonable limits
+            if ($perPage > 10000) {
+                $perPage = 10000;
+            }
+            
             $contracts = $query
-                ->with(['property'])
+                ->with(['property', 'tenant', 'unit'])
                 ->select([
                     'id', 'contract_id', 'reference', 'property_id', 'property_name', 
-                    'property_type', 'unit_number', 'tenant_name', 'rent_amount', 
-                    'status', 'contract_type', 'unit_mode',
-                    'start_date', 'end_date', 'created_at', 
-                    'updated_at'
+                    'property_type', 'unit_number', 'unit_id', 'tenant_id', 'tenant_name', 
+                    'rent_amount', 'security_deposit', 'status', 'contract_type', 'unit_mode',
+                    'start_date', 'end_date', 'property_owner', 'terminated_at', 'cheque_details', 
+                    'created_at', 'updated_at'
                 ])
                 ->orderBy('created_at', 'desc')
                 ->paginate($perPage);
 
-            // Format the response to include city, country and branch_name from property
+            // Format the response to include city, country, branch_name, and unit status from relationships
             $formattedContracts = $contracts->getCollection()->map(function ($contract) {
                 $data = $contract->toArray();
                 $data['city'] = $contract->property ? $contract->property->city : null;
                 $data['country'] = $contract->property ? $contract->property->country : null;
+                
+                // Get unit status - handle both single and multi-unit contracts
+                // For active contracts, the unit should show as "occupied" regardless of DB value
+                $unitStatus = null;
+                $isContractActive = $this->isContractCurrentlyActive($contract);
+                
+                if ($isContractActive) {
+                    // Active contracts always show unit as occupied
+                    $unitStatus = 'occupied';
+                } else {
+                    // For non-active contracts, show actual unit status from database
+                    if ($contract->unit_mode === 'multi') {
+                        // For multi-unit contracts, get primary unit status or first unit status
+                        $contractUnits = \App\Models\ContractUnit::where('contract_id', $contract->id)
+                            ->with('unit')
+                            ->orderBy('is_primary', 'desc')
+                            ->first();
+                        if ($contractUnits && $contractUnits->unit) {
+                            $unitStatus = $contractUnits->unit->status;
+                        }
+                    } else {
+                        // For single-unit contracts, use the direct unit relationship
+                        $unitStatus = $contract->unit ? $contract->unit->status : null;
+                    }
+                }
+                $data['unit_status'] = $unitStatus;
+                
+                // Determine payment type(s) from cheque_details
+                $paymentType = 'CHEQUE'; // Default
+                $chequeDetails = $contract->cheque_details ?? [];
+                if (is_string($chequeDetails)) {
+                    $chequeDetails = json_decode($chequeDetails, true) ?? [];
+                }
+                
+                if (!empty($chequeDetails) && is_array($chequeDetails)) {
+                    $paymentTypes = [];
+                    foreach ($chequeDetails as $detail) {
+                        $type = strtoupper($detail['payment_type'] ?? 'CHEQUE');
+                        // Normalize payment type names
+                        if ($type === 'BANK_TRANSFER' || $type === 'BANK TRANSFER') {
+                            $type = 'BANK_TRANSFER';
+                        }
+                        $paymentTypes[] = $type;
+                    }
+                    
+                    // Get unique payment types
+                    $uniquePaymentTypes = array_unique($paymentTypes);
+                    
+                    if (count($uniquePaymentTypes) > 1) {
+                        $paymentType = 'MIXED';
+                    } elseif (count($uniquePaymentTypes) === 1) {
+                        $paymentType = reset($uniquePaymentTypes);
+                    }
+                }
+                $data['payment_type'] = $paymentType;
+                
+                // Get final settlement reference if exists
+                $finalSettlement = \App\Models\FinalSettlement::where('contract_id', $contract->id)
+                    ->orderBy('created_at', 'desc')
+                    ->first();
+                $data['settlement_number'] = $finalSettlement ? $finalSettlement->settlement_number : null;
                 
                 // Get branch_name through property -> city (by city_id) -> branch
                 $branchName = null;
@@ -166,6 +299,7 @@ class ContractController extends Controller
                 }
                 $data['branch_name'] = $branchName;
                 unset($data['property']); // Remove the property object, keep only city, country and branch_name
+                unset($data['unit']); // Remove the unit object, keep only unit_status
                 return $data;
             });
 
@@ -300,6 +434,49 @@ class ContractController extends Controller
                 $contractData['cheque_details'] = is_string($contractData['cheque_details']) 
                     ? json_decode($contractData['cheque_details'], true)
                     : $contractData['cheque_details'];
+            }
+
+            // 🆕 OWNER ACCOUNT INTEGRATION: Ensure owner accounts exist before creating contract
+            try {
+                $property = Property::find($contractData['property_id']);
+                if ($property && $property->owner_id) {
+                    \Log::info('🏢 Ensuring owner accounts for contract creation', [
+                        'property_id' => $property->id,
+                        'property_name' => $property->name,
+                        'owner_id' => $property->owner_id
+                    ]);
+                    
+                    // Get or create owner revenue account
+                    $ownerRevenueAccount = $this->ownerAccountService->getOrCreateOwnerRevenueAccount($property);
+                    
+                    // Get or create owner payable account
+                    $ownerPayableAccount = $this->ownerAccountService->getOrCreateOwnerPayableAccount($property);
+                    
+                    if ($ownerRevenueAccount) {
+                        $contractData['owner_revenue_account_id'] = $ownerRevenueAccount->id;
+                        $contractData['owner_payable_account_id'] = $ownerPayableAccount ? $ownerPayableAccount->id : null;
+                        
+                        \Log::info('✅ Owner accounts linked to contract', [
+                            'revenue_account_id' => $ownerRevenueAccount->id,
+                            'revenue_account_code' => $ownerRevenueAccount->account_code,
+                            'payable_account_id' => $ownerPayableAccount ? $ownerPayableAccount->id : null,
+                            'payable_account_code' => $ownerPayableAccount ? $ownerPayableAccount->account_code : null
+                        ]);
+                    } else {
+                        \Log::warning('⚠️ Owner revenue account could not be created - contract will proceed without accounting integration');
+                    }
+                } else {
+                    \Log::warning('⚠️ Property or owner not found - contract will proceed without owner accounts', [
+                        'property_id' => $contractData['property_id'] ?? 'NOT_SET',
+                        'has_property' => isset($property),
+                        'has_owner' => $property ? isset($property->owner_id) : false
+                    ]);
+                }
+            } catch (\Exception $ownerAccountError) {
+                \Log::error('❌ Owner account setup error: ' . $ownerAccountError->getMessage());
+                \Log::error('Stack trace: ' . $ownerAccountError->getTraceAsString());
+                // Don't fail contract creation if owner account setup fails
+                \Log::warning('Contract creation will continue without owner account integration');
             }
 
             try {
@@ -2280,5 +2457,21 @@ class ContractController extends Controller
         }
     }
 
+    /**
+     * Check if a contract is currently active based on dates
+     */
+    private function isContractCurrentlyActive($contract): bool
+    {
+        // Contract is terminated
+        if ($contract->terminated_at) {
+            return false;
+        }
 
+        $now = now();
+        $startDate = \Carbon\Carbon::parse($contract->start_date);
+        $endDate = \Carbon\Carbon::parse($contract->end_date);
+
+        // Contract is active if current date is between start and end date
+        return $now->between($startDate, $endDate);
+    }
 }

@@ -273,95 +273,120 @@ class FinanceReportController extends Controller
     {
         $startDate = $request->input('start_date', Carbon::now()->startOfYear()->toDateString());
         $endDate = $request->input('end_date', Carbon::now()->endOfYear()->toDateString());
-        $propertyId = $request->input('property_id');
         $branchId = $request->input('branch_id');
 
-        // Income: Receipts grouped by category
-        $incomeQuery = FinancialVoucher::where('voucher_type', 'RECEIPT')
-            ->whereBetween('voucher_date', [$startDate, $endDate]);
-        
-        // Apply branch filtering through contract's property
-        if ($branchId && $branchId !== 'all') {
-            $incomeQuery->whereHas('contract.property.city', function($q) use ($branchId) {
-                $q->where('branch_id', $branchId);
-            });
-        }
-            
-        if ($propertyId) {
-            $incomeQuery->whereHas('contract', fn($q) => $q->where('property_id', $propertyId));
-        }
-        
-        // Use chunking for large datasets
-        $revenueData = [];
-        $totalIncome = 0;
-        $incomeQuery->chunk(500, function($chunk) use (&$revenueData, &$totalIncome) {
-            foreach ($chunk as $receipt) {
-                $category = $receipt->fee_item ?: 'Other Income';
-                if (!isset($revenueData[$category])) {
-                    $revenueData[$category] = 0;
-                }
-                $revenueData[$category] += $receipt->amount;
-                $totalIncome += $receipt->amount;
-            }
-        });
-        
-        $revenueByCategory = collect($revenueData)->map(function($amount, $category) {
-            return [
-                'category' => $category,
-                'amount' => floatval($amount)
-            ];
-        })->values();
+        // Get revenue accounts (4000-4999)
+        $revenueAccounts = \App\Models\ChartOfAccount::where('account_code', '>=', '4000')
+            ->where('account_code', '<', '5000')
+            ->where('is_active', true)
+            ->orderBy('account_code')
+            ->get();
 
-        // Expenses: Payables grouped by category
-        $expenseQuery = Payable::whereBetween('payment_date', [$startDate, $endDate]);
-        
-        // Apply branch filtering through property
-        if ($branchId && $branchId !== 'all') {
-            $expenseQuery->whereHas('property.city', function($q) use ($branchId) {
-                $q->where('branch_id', $branchId);
-            });
+        // Get expense accounts (5000-5999) - TRUE expenses only
+        $expenseAccounts = \App\Models\ChartOfAccount::where('account_code', '>=', '5000')
+            ->where('account_code', '<', '6000')
+            ->where('is_active', true)
+            ->orderBy('account_code')
+            ->get();
+
+        // Get owner payable accounts (2030-2039) - NOT expenses
+        $ownerPayableAccounts = \App\Models\ChartOfAccount::where('account_code', '>=', '2030')
+            ->where('account_code', '<', '2040')
+            ->where('is_active', true)
+            ->orderBy('account_code')
+            ->get();
+
+        // Calculate Revenue (Credits to revenue accounts)
+        $revenueData = [];
+        $totalRevenue = 0;
+        foreach ($revenueAccounts as $account) {
+            $credits = JournalEntryLine::where('account_id', $account->id)
+                ->where('credit_amount', '>', 0)
+                ->whereHas('journalEntry', function ($q) use ($startDate, $endDate, $branchId) {
+                    $q->where('is_posted', true)
+                      ->whereBetween('entry_date', [$startDate, $endDate]);
+                    if ($branchId && $branchId !== 'all') {
+                        $q->where('branch_id', $branchId);
+                    }
+                })
+                ->sum('credit_amount');
+
+            if ($credits > 0) {
+                $revenueData[] = [
+                    'account_code' => $account->account_code,
+                    'account_name' => $account->account_name,
+                    'amount' => floatval(round($credits, 2))
+                ];
+                $totalRevenue += $credits;
+            }
         }
-        
-        if ($propertyId) {
-            $expenseQuery->where('property_id', $propertyId);
-        }
-        
-        // Use chunking for large datasets
+
+        // Calculate Expenses (Debits to expense accounts)
         $expenseData = [];
         $totalExpenses = 0;
-        $expenseQuery->chunk(500, function($chunk) use (&$expenseData, &$totalExpenses) {
-            foreach ($chunk as $payable) {
-                $category = $payable->payment_for ?: 'Other Expenses';
-                if (!isset($expenseData[$category])) {
-                    $expenseData[$category] = 0;
-                }
-                $expenseData[$category] += $payable->amount;
-                $totalExpenses += $payable->amount;
+        foreach ($expenseAccounts as $account) {
+            $debits = JournalEntryLine::where('account_id', $account->id)
+                ->where('debit_amount', '>', 0)
+                ->whereHas('journalEntry', function ($q) use ($startDate, $endDate, $branchId) {
+                    $q->where('is_posted', true)
+                      ->whereBetween('entry_date', [$startDate, $endDate]);
+                    if ($branchId && $branchId !== 'all') {
+                        $q->where('branch_id', $branchId);
+                    }
+                })
+                ->sum('debit_amount');
+
+            if ($debits > 0) {
+                $expenseData[] = [
+                    'account_code' => $account->account_code,
+                    'account_name' => $account->account_name,
+                    'amount' => floatval(round($debits, 2))
+                ];
+                $totalExpenses += $debits;
             }
-        });
-        
-        $expensesByCategory = collect($expenseData)->map(function($amount, $category) {
-            return [
-                'category' => $category,
-                'amount' => floatval($amount)
-            ];
-        })->values();
-        
-        $totalExpenses = $payables->sum('amount');
-        
-        $netProfit = $totalIncome - $totalExpenses;
-        $profitMargin = $totalIncome > 0 ? (($netProfit) / $totalIncome) * 100 : 0;
+        }
+
+        // Calculate Owner Settlements (Credits to 2030-2039) - NOT included in expenses
+        $ownerSettlementData = [];
+        $totalOwnerSettlements = 0;
+        foreach ($ownerPayableAccounts as $account) {
+            $credits = JournalEntryLine::where('account_id', $account->id)
+                ->where('credit_amount', '>', 0)
+                ->whereHas('journalEntry', function ($q) use ($startDate, $endDate, $branchId) {
+                    $q->where('is_posted', true)
+                      ->whereBetween('entry_date', [$startDate, $endDate]);
+                    if ($branchId && $branchId !== 'all') {
+                        $q->where('branch_id', $branchId);
+                    }
+                })
+                ->sum('credit_amount');
+
+            if ($credits > 0) {
+                $ownerSettlementData[] = [
+                    'account_code' => $account->account_code,
+                    'account_name' => $account->account_name,
+                    'amount' => floatval(round($credits, 2))
+                ];
+                $totalOwnerSettlements += $credits;
+            }
+        }
+
+        $netProfit = $totalRevenue - $totalExpenses;
+        $profitMargin = $totalRevenue > 0 ? (($netProfit) / $totalRevenue) * 100 : 0;
 
         return response()->json([
             'success' => true,
             'data' => [
-                'revenue' => $revenueByCategory,
-                'expenses' => $expensesByCategory,
-                'total_revenue' => floatval($totalIncome),
-                'total_expenses' => floatval($totalExpenses),
-                'net_profit' => floatval($netProfit),
+                'revenue' => $revenueData,
+                'expenses' => $expenseData,
+                'owner_settlements' => $ownerSettlementData,
+                'total_revenue' => floatval(round($totalRevenue, 2)),
+                'total_expenses' => floatval(round($totalExpenses, 2)),
+                'total_owner_settlements' => floatval(round($totalOwnerSettlements, 2)),
+                'net_profit' => floatval(round($netProfit, 2)),
                 'profit_margin' => round($profitMargin, 2),
-                'period' => ['start' => $startDate, 'end' => $endDate]
+                'period' => ['start' => $startDate, 'end' => $endDate],
+                'note' => 'Owner settlements (2030-2039) are NOT included in expenses or net profit calculation'
             ],
             'period' => ['start' => $startDate, 'end' => $endDate]
         ]);
@@ -583,6 +608,7 @@ class FinanceReportController extends Controller
     /**
      * 9. Trial Balance
      * Lists all accounts with debit and credit balances
+     * Groups by account type and highlights owner payable accounts (2030+)
      */
     public function trialBalance(Request $request)
     {
@@ -597,12 +623,21 @@ class FinanceReportController extends Controller
             $accountsQuery->where('branch_id', $branchId);
         }
         
-        // Use chunking for large account lists
-        $trialBalanceData = [];
+        // Group accounts by type
+        $groupedAccounts = [
+            'asset' => [],
+            'liability' => [],
+            'equity' => [],
+            'revenue' => [],
+            'expense' => [],
+            'owner_payable' => [] // Special group for 2030+ accounts
+        ];
+        
         $totalDebits = 0;
         $totalCredits = 0;
+        $parentAccountBalances = []; // To compute parent account balances
         
-        $accountsQuery->orderBy('account_code')->chunk(500, function ($accounts) use (&$trialBalanceData, &$totalDebits, &$totalCredits, $startDate, $endDate) {
+        $accountsQuery->orderBy('account_code')->chunk(500, function ($accounts) use (&$groupedAccounts, &$totalDebits, &$totalCredits, &$parentAccountBalances, $startDate, $endDate) {
             foreach ($accounts as $account) {
                 // Get opening balance (before start date)
                 $openingDebits = JournalEntryLine::where('account_id', $account->id)
@@ -666,17 +701,43 @@ class FinanceReportController extends Controller
                     }
                 }
 
+                // Check if this is an owner payable account (2030-2039)
+                $isOwnerPayout = $account->account_code >= '2030' && $account->account_code < '2040';
+                
+                // Determine parent account code (first 4 digits for grouping)
+                $parentCode = substr($account->account_code, 0, 4);
+                if (!isset($parentAccountBalances[$parentCode])) {
+                    $parentAccountBalances[$parentCode] = 0;
+                }
+                $parentAccountBalances[$parentCode] += $closingBalance;
+
                 // Only include accounts with activity
                 if ($periodDebits > 0 || $periodCredits > 0 || abs($openingBalance) > 0.01) {
-                    $trialBalanceData[] = [
+                    $accountData = [
                         'account_code' => $account->account_code,
                         'account_name' => $account->account_name,
                         'account_type' => $account->account_type,
+                        'parent_account_id' => $account->parent_account_id,
+                        'level' => $account->level ?? 1,
                         'opening_balance' => floatval(round($openingBalance, 2)),
                         'debit' => floatval(round($periodDebits, 2)),
                         'credit' => floatval(round($periodCredits, 2)),
-                        'closing_balance' => floatval(round($closingBalance, 2))
+                        'closing_balance' => floatval(round($closingBalance, 2)),
+                        'debit_balance' => floatval(round($debitBalance, 2)),
+                        'credit_balance' => floatval(round($creditBalance, 2)),
+                        'is_owner_payout' => $isOwnerPayout
                     ];
+
+                    // Group by account type, with special handling for owner payables
+                    if ($isOwnerPayout) {
+                        $groupedAccounts['owner_payable'][] = $accountData;
+                    } else {
+                        $type = strtolower($account->account_type ?? 'asset');
+                        if (!isset($groupedAccounts[$type])) {
+                            $groupedAccounts[$type] = [];
+                        }
+                        $groupedAccounts[$type][] = $accountData;
+                    }
 
                     $totalDebits += $debitBalance;
                     $totalCredits += $creditBalance;
@@ -684,15 +745,29 @@ class FinanceReportController extends Controller
             }
         });
         
+        // Calculate group totals
+        $groupTotals = [];
+        foreach ($groupedAccounts as $type => $accounts) {
+            $groupTotals[$type] = [
+                'total_debit' => array_sum(array_column($accounts, 'debit_balance')),
+                'total_credit' => array_sum(array_column($accounts, 'credit_balance')),
+                'total_closing_balance' => array_sum(array_column($accounts, 'closing_balance')),
+                'count' => count($accounts)
+            ];
+        }
+        
         return response()->json([
             'success' => true,
             'data' => [
-                'accounts' => $trialBalanceData,
+                'accounts_by_type' => $groupedAccounts,
+                'group_totals' => $groupTotals,
+                'parent_account_balances' => $parentAccountBalances,
                 'total_debit' => floatval(round($totalDebits, 2)),
                 'total_credit' => floatval(round($totalCredits, 2)),
                 'difference' => floatval(round(abs($totalDebits - $totalCredits), 2)),
                 'is_balanced' => abs($totalDebits - $totalCredits) < 0.01,
-                'period' => ['start' => $startDate, 'end' => $endDate]
+                'period' => ['start' => $startDate, 'end' => $endDate],
+                'note' => 'Owner payable accounts (2030-2039) are highlighted separately and NOT classified as expenses'
             ],
             'period' => ['start' => $startDate, 'end' => $endDate]
         ]);
@@ -1929,11 +2004,12 @@ class FinanceReportController extends Controller
             
             $expenses = collect($expenseData)->map(function($items, $key) {
                     [$propertyName, $category] = explode('|', $key);
+                    $itemsCollection = collect($items);
                     return [
                         'property_name' => $propertyName,
                         'category' => $category,
-                        'amount' => $items->sum('amount'),
-                        'count' => $items->count()
+                        'amount' => $itemsCollection->sum('amount'),
+                        'count' => $itemsCollection->count()
                     ];
                 })->values();
 
@@ -2395,6 +2471,499 @@ class FinanceReportController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to generate contracts revenue report',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Vendor Invoice Aging Report
+     * Shows unpaid/partially paid invoices grouped by age buckets
+     */
+    public function vendorInvoiceAging(Request $request)
+    {
+        try {
+            $asOfDate = $request->input('as_of_date', Carbon::now()->toDateString());
+            $vendorId = $request->input('vendor_id');
+            
+            $query = \App\Models\VendorInvoice::with(['vendor', 'property', 'unit'])
+                ->whereIn('status', ['APPROVED', 'PARTIALLY_PAID', 'OVERDUE'])
+                ->where('outstanding_amount', '>', 0);
+            
+            // Apply branch filtering
+            $this->applyBranchFilter($query, $request);
+            
+            if ($vendorId) {
+                $query->where('vendor_id', $vendorId);
+            }
+            
+            $invoices = $query->get();
+            
+            $agingBuckets = [
+                'current' => ['label' => 'Current (Not Due)', 'invoices' => [], 'total' => 0],
+                '1-30' => ['label' => '1-30 Days', 'invoices' => [], 'total' => 0],
+                '31-60' => ['label' => '31-60 Days', 'invoices' => [], 'total' => 0],
+                '61-90' => ['label' => '61-90 Days', 'invoices' => [], 'total' => 0],
+                '90+' => ['label' => '90+ Days', 'invoices' => [], 'total' => 0],
+            ];
+            
+            foreach ($invoices as $invoice) {
+                $daysOverdue = Carbon::parse($invoice->due_date)->diffInDays(Carbon::parse($asOfDate), false);
+                
+                $invoiceData = [
+                    'id' => $invoice->id,
+                    'invoice_number' => $invoice->invoice_number,
+                    'vendor_invoice_ref' => $invoice->vendor_invoice_ref,
+                    'vendor_name' => $invoice->vendor->name ?? 'Unknown',
+                    'invoice_date' => $invoice->invoice_date->format('Y-m-d'),
+                    'due_date' => $invoice->due_date->format('Y-m-d'),
+                    'total_amount' => (float) $invoice->total_amount,
+                    'paid_amount' => (float) $invoice->paid_amount,
+                    'outstanding_amount' => (float) $invoice->outstanding_amount,
+                    'days_overdue' => max(0, $daysOverdue),
+                    'property_name' => $invoice->property->name ?? null,
+                    'category' => $invoice->category,
+                ];
+                
+                if ($daysOverdue < 0) {
+                    $agingBuckets['current']['invoices'][] = $invoiceData;
+                    $agingBuckets['current']['total'] += $invoice->outstanding_amount;
+                } elseif ($daysOverdue <= 30) {
+                    $agingBuckets['1-30']['invoices'][] = $invoiceData;
+                    $agingBuckets['1-30']['total'] += $invoice->outstanding_amount;
+                } elseif ($daysOverdue <= 60) {
+                    $agingBuckets['31-60']['invoices'][] = $invoiceData;
+                    $agingBuckets['31-60']['total'] += $invoice->outstanding_amount;
+                } elseif ($daysOverdue <= 90) {
+                    $agingBuckets['61-90']['invoices'][] = $invoiceData;
+                    $agingBuckets['61-90']['total'] += $invoice->outstanding_amount;
+                } else {
+                    $agingBuckets['90+']['invoices'][] = $invoiceData;
+                    $agingBuckets['90+']['total'] += $invoice->outstanding_amount;
+                }
+            }
+            
+            $totalOutstanding = $invoices->sum('outstanding_amount');
+            
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'aging_buckets' => $agingBuckets,
+                    'summary' => [
+                        'as_of_date' => $asOfDate,
+                        'total_invoices' => $invoices->count(),
+                        'total_outstanding' => round($totalOutstanding, 2),
+                        'current_total' => round($agingBuckets['current']['total'], 2),
+                        'overdue_1_30' => round($agingBuckets['1-30']['total'], 2),
+                        'overdue_31_60' => round($agingBuckets['31-60']['total'], 2),
+                        'overdue_61_90' => round($agingBuckets['61-90']['total'], 2),
+                        'overdue_90_plus' => round($agingBuckets['90+']['total'], 2),
+                    ]
+                ]
+            ]);
+            
+        } catch (\Exception $e) {
+            Log::error('Vendor invoice aging report failed', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to generate vendor invoice aging report',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Invoice Payment Status Report
+     * Shows all invoices with payment status and allocation details
+     */
+    public function invoicePaymentStatus(Request $request)
+    {
+        try {
+            $startDate = $request->input('start_date', Carbon::now()->startOfMonth()->toDateString());
+            $endDate = $request->input('end_date', Carbon::now()->endOfMonth()->toDateString());
+            $vendorId = $request->input('vendor_id');
+            $status = $request->input('status');
+            
+            $query = \App\Models\VendorInvoice::with([
+                'vendor',
+                'property',
+                'unit',
+                'invoicePayments.payment',
+                'expenseAccount',
+                'payableAccount'
+            ])->whereBetween('invoice_date', [$startDate, $endDate]);
+            
+            // Apply branch filtering
+            $this->applyBranchFilter($query, $request);
+            
+            if ($vendorId) {
+                $query->where('vendor_id', $vendorId);
+            }
+            
+            if ($status) {
+                $query->where('status', $status);
+            }
+            
+            $invoices = $query->orderBy('invoice_date', 'desc')->get();
+            
+            $reportData = [];
+            $summary = [
+                'total_invoices' => 0,
+                'total_invoice_amount' => 0,
+                'total_paid_amount' => 0,
+                'total_outstanding_amount' => 0,
+                'status_breakdown' => [],
+            ];
+            
+            foreach ($invoices as $invoice) {
+                $payments = [];
+                foreach ($invoice->invoicePayments as $allocation) {
+                    $payments[] = [
+                        'payment_date' => $allocation->payment->payment_date->format('Y-m-d'),
+                        'payment_voucher' => $allocation->payment->voucher_number,
+                        'allocated_amount' => (float) $allocation->allocated_amount,
+                        'discount_taken' => (float) $allocation->discount_taken,
+                        'payment_method' => $allocation->payment->payment_type,
+                    ];
+                }
+                
+                $reportData[] = [
+                    'id' => $invoice->id,
+                    'invoice_number' => $invoice->invoice_number,
+                    'vendor_invoice_ref' => $invoice->vendor_invoice_ref,
+                    'vendor_name' => $invoice->vendor->name ?? 'Unknown',
+                    'invoice_date' => $invoice->invoice_date->format('Y-m-d'),
+                    'due_date' => $invoice->due_date->format('Y-m-d'),
+                    'total_amount' => (float) $invoice->total_amount,
+                    'paid_amount' => (float) $invoice->paid_amount,
+                    'outstanding_amount' => (float) $invoice->outstanding_amount,
+                    'status' => $invoice->status,
+                    'category' => $invoice->category,
+                    'property_name' => $invoice->property->name ?? null,
+                    'payments' => $payments,
+                    'payment_count' => count($payments),
+                ];
+                
+                $summary['total_invoices']++;
+                $summary['total_invoice_amount'] += $invoice->total_amount;
+                $summary['total_paid_amount'] += $invoice->paid_amount;
+                $summary['total_outstanding_amount'] += $invoice->outstanding_amount;
+                
+                $statusKey = $invoice->status;
+                if (!isset($summary['status_breakdown'][$statusKey])) {
+                    $summary['status_breakdown'][$statusKey] = [
+                        'count' => 0,
+                        'total_amount' => 0,
+                    ];
+                }
+                $summary['status_breakdown'][$statusKey]['count']++;
+                $summary['status_breakdown'][$statusKey]['total_amount'] += $invoice->total_amount;
+            }
+            
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'invoices' => $reportData,
+                    'summary' => $summary,
+                    'period' => [
+                        'start_date' => $startDate,
+                        'end_date' => $endDate,
+                    ]
+                ]
+            ]);
+            
+        } catch (\Exception $e) {
+            Log::error('Invoice payment status report failed', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to generate invoice payment status report',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Vendor Statement Report
+     * Shows all invoices and payments for a specific vendor
+     */
+    public function vendorStatement(Request $request, $vendorId)
+    {
+        try {
+            $startDate = $request->input('start_date', Carbon::now()->startOfYear()->toDateString());
+            $endDate = $request->input('end_date', Carbon::now()->toDateString());
+            
+            $vendor = \App\Models\Contact::findOrFail($vendorId);
+            
+            // Get all invoices for this vendor
+            $invoices = \App\Models\VendorInvoice::where('vendor_id', $vendorId)
+                ->whereBetween('invoice_date', [$startDate, $endDate])
+                ->with(['invoicePayments.payment', 'property', 'unit'])
+                ->orderBy('invoice_date', 'asc')
+                ->get();
+            
+            // Get all direct payments to this vendor (not via invoices)
+            $directPayments = \App\Models\Payable::where('contractor_id', $vendorId)
+                ->whereBetween('payment_date', [$startDate, $endDate])
+                ->whereDoesntHave('invoicePayments')
+                ->with(['property', 'unit'])
+                ->orderBy('payment_date', 'asc')
+                ->get();
+            
+            $transactions = [];
+            $runningBalance = 0;
+            
+            // Add invoices as transactions (increase liability)
+            foreach ($invoices as $invoice) {
+                $runningBalance += $invoice->total_amount;
+                
+                $transactions[] = [
+                    'date' => $invoice->invoice_date->format('Y-m-d'),
+                    'type' => 'INVOICE',
+                    'reference' => $invoice->invoice_number,
+                    'description' => $invoice->description ?? $invoice->category,
+                    'invoice_amount' => (float) $invoice->total_amount,
+                    'payment_amount' => 0,
+                    'balance' => $runningBalance,
+                    'status' => $invoice->status,
+                ];
+                
+                // Add payments for this invoice (reduce liability)
+                foreach ($invoice->invoicePayments as $allocation) {
+                    $runningBalance -= $allocation->allocated_amount;
+                    
+                    $transactions[] = [
+                        'date' => $allocation->payment->payment_date->format('Y-m-d'),
+                        'type' => 'PAYMENT',
+                        'reference' => $allocation->payment->voucher_number,
+                        'description' => "Payment for invoice {$invoice->invoice_number}",
+                        'invoice_amount' => 0,
+                        'payment_amount' => (float) $allocation->allocated_amount,
+                        'balance' => $runningBalance,
+                        'payment_method' => $allocation->payment->payment_type,
+                    ];
+                }
+            }
+            
+            // Add direct payments
+            foreach ($directPayments as $payment) {
+                $runningBalance -= $payment->amount;
+                
+                $transactions[] = [
+                    'date' => $payment->payment_date->format('Y-m-d'),
+                    'type' => 'PAYMENT',
+                    'reference' => $payment->voucher_number,
+                    'description' => $payment->remarks ?? $payment->payment_for,
+                    'invoice_amount' => 0,
+                    'payment_amount' => (float) $payment->amount,
+                    'balance' => $runningBalance,
+                    'payment_method' => $payment->payment_type,
+                ];
+            }
+            
+            // Sort transactions by date
+            usort($transactions, function($a, $b) {
+                return strcmp($a['date'], $b['date']);
+            });
+            
+            // Recalculate running balance
+            $runningBalance = 0;
+            foreach ($transactions as &$transaction) {
+                if ($transaction['type'] === 'INVOICE') {
+                    $runningBalance += $transaction['invoice_amount'];
+                } else {
+                    $runningBalance -= $transaction['payment_amount'];
+                }
+                $transaction['balance'] = $runningBalance;
+            }
+            
+            $summary = [
+                'vendor_name' => $vendor->name,
+                'vendor_id' => $vendor->id,
+                'total_invoices' => $invoices->count(),
+                'total_invoiced' => $invoices->sum('total_amount'),
+                'total_paid' => $invoices->sum('paid_amount') + $directPayments->sum('amount'),
+                'outstanding_balance' => $invoices->sum('outstanding_amount'),
+                'direct_payments' => $directPayments->count(),
+                'direct_payments_amount' => $directPayments->sum('amount'),
+            ];
+            
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'vendor' => [
+                        'id' => $vendor->id,
+                        'name' => $vendor->name,
+                        'email' => $vendor->email,
+                        'phone' => $vendor->phone,
+                    ],
+                    'transactions' => $transactions,
+                    'summary' => $summary,
+                    'period' => [
+                        'start_date' => $startDate,
+                        'end_date' => $endDate,
+                    ]
+                ]
+            ]);
+            
+        } catch (\Exception $e) {
+            Log::error('Vendor statement report failed', [
+                'vendor_id' => $vendorId,
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to generate vendor statement',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Owner Statement of Account
+     * Generate detailed financial statement for property owners
+     */
+    public function ownerStatement(Request $request)
+    {
+        try {
+            $ownerId = $request->input('owner_id');
+            $startDate = $request->input('start_date', Carbon::now()->startOfYear()->toDateString());
+            $endDate = $request->input('end_date', Carbon::now()->toDateString());
+
+            if (!$ownerId) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Owner ID is required'
+                ], 400);
+            }
+
+            // Get owner (contact)
+            $owner = \App\Models\Contact::find($ownerId);
+            
+            if (!$owner) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Owner not found'
+                ], 404);
+            }
+
+            // Get properties owned by this owner
+            $properties = \App\Models\Property::where('owner_id', $ownerId)->get();
+            $propertyIds = $properties->pluck('id')->toArray();
+            $propertyNames = $properties->pluck('name')->implode(', ');
+            
+            // Get all receipts for owner's properties in the date range
+            $receipts = \App\Models\Receipt::whereIn('property_id', $propertyIds)
+                ->whereBetween('receipt_date', [$startDate, $endDate])
+                ->orderBy('receipt_date')
+                ->get();
+
+            // Get all payables/expenses for owner's properties in the date range
+            $payables = \App\Models\Payable::whereIn('property_id', $propertyIds)
+                ->whereBetween('payment_date', [$startDate, $endDate])
+                ->orderBy('payment_date')
+                ->get();
+
+            // Build transactions list
+            $transactions = [];
+            $runningBalance = 0;
+            $totalReceipts = 0;
+            $totalPayments = 0;
+            $totalDeductions = 0;
+
+            // Add receipts as credits
+            foreach ($receipts as $receipt) {
+                $amount = floatval($receipt->amount);
+                $runningBalance += $amount;
+                $totalReceipts += $amount;
+                
+                $transactions[] = [
+                    'date' => $receipt->receipt_date,
+                    'description' => $receipt->description ?? 'Receipt - ' . ($receipt->receipt_number ?? 'N/A'),
+                    'receipt_number' => $receipt->receipt_number ?? '',
+                    'debit' => 0,
+                    'credit' => $amount,
+                    'balance' => $runningBalance,
+                    'type' => 'receipt'
+                ];
+            }
+
+            // Add payables as debits
+            foreach ($payables as $payable) {
+                $amount = floatval($payable->amount);
+                $runningBalance -= $amount;
+                $totalPayments += $amount;
+                
+                $transactions[] = [
+                    'date' => $payable->payment_date,
+                    'description' => $payable->description ?? 'Payment - ' . ($payable->reference ?? 'N/A'),
+                    'receipt_number' => $payable->reference ?? '',
+                    'debit' => $amount,
+                    'credit' => 0,
+                    'balance' => $runningBalance,
+                    'type' => 'payment'
+                ];
+            }
+
+            // Sort transactions by date
+            usort($transactions, function($a, $b) {
+                return strtotime($a['date']) - strtotime($b['date']);
+            });
+
+            // Recalculate running balance after sorting
+            $runningBalance = 0;
+            foreach ($transactions as &$transaction) {
+                $runningBalance += $transaction['credit'] - $transaction['debit'];
+                $transaction['balance'] = $runningBalance;
+            }
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'owner' => [
+                        'id' => $owner->id,
+                        'name' => $owner->name,
+                        'email' => $owner->email ?? '',
+                        'phone' => $owner->phone ?? ''
+                    ],
+                    'property' => [
+                        'id' => 0,
+                        'name' => $propertyNames ?: 'No properties',
+                        'address' => ''
+                    ],
+                    'period' => [
+                        'start_date' => $startDate,
+                        'end_date' => $endDate
+                    ],
+                    'opening_balance' => 0,
+                    'transactions' => $transactions,
+                    'closing_balance' => $runningBalance,
+                    'summary' => [
+                        'total_receipts' => round($totalReceipts, 2),
+                        'total_payments' => round($totalPayments, 2),
+                        'total_deductions' => round($totalDeductions, 2)
+                    ]
+                ]
+            ]);
+        } catch (\Exception $e) {
+            Log::error('Owner statement report failed', [
+                'owner_id' => $request->input('owner_id'),
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to generate owner statement',
                 'error' => $e->getMessage()
             ], 500);
         }

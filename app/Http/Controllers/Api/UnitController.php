@@ -31,8 +31,8 @@ class UnitController extends Controller
                 'guard' => auth()->getDefaultDriver()
             ]);
             
-            // Load property with city and country information
-            $query = Unit::with('property:id,name,reference,city,city_id,country');
+            // Load property with city, country, address and type information
+            $query = Unit::with('property:id,name,reference,city,city_id,country,address,type');
 
             // Apply city-based access control (only if user is authenticated)
             if ($user && $user instanceof \App\Models\User) {

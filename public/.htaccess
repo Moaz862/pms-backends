@@ -27,11 +27,12 @@
     RewriteRule ^ index.php [L]
 </IfModule>
 
-# CORS Headers (if mod_headers is available)
-<IfModule mod_headers.c>
-    Header always set Access-Control-Allow-Origin "https://alsarouj.com"
-    Header always set Access-Control-Allow-Methods "GET, POST, PUT, DELETE, PATCH, OPTIONS"
-    Header always set Access-Control-Allow-Headers "Content-Type, Authorization, X-Requested-With, Accept, Origin"
-    Header always set Access-Control-Allow-Credentials "true"
-    Header always set Access-Control-Max-Age "86400"
-</IfModule>
+# CORS Headers - REMOVED: Let Laravel middleware handle CORS dynamically
+# This was causing issues with x-xsrf-token header not being allowed
+# <IfModule mod_headers.c>
+#     Header always set Access-Control-Allow-Origin "https://alsarouj.com"
+#     Header always set Access-Control-Allow-Methods "GET, POST, PUT, DELETE, PATCH, OPTIONS"
+#     Header always set Access-Control-Allow-Headers "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-XSRF-TOKEN, x-xsrf-token, X-CSRF-TOKEN, x-csrf-token"
+#     Header always set Access-Control-Allow-Credentials "true"
+#     Header always set Access-Control-Max-Age "86400"
+# </IfModule>

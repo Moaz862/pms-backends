@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Http\Controllers\API;
+namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Cheque;
@@ -26,14 +26,56 @@ class ChequeController extends Controller
     }
 
     /**
-     * Generate voucher number
+     * Generate voucher number with optional branch prefix
      */
-    private function generateVoucherNumber(): string
+    private function generateVoucherNumber(?int $branchId = null): string
     {
+        $prefix = '';
+        if ($branchId) {
+            $branch = \App\Models\Branch::find($branchId);
+            if ($branch && $branch->code) {
+                $prefix = $branch->code . '-';
+            }
+        }
+        
         $lastVoucher = \App\Models\FinancialVoucher::orderBy('id', 'desc')->first();
-        $lastNumber = $lastVoucher ? (int) $lastVoucher->voucher_number : 0;
+        $lastNumber = $lastVoucher ? (int) preg_replace('/[^0-9]/', '', $lastVoucher->voucher_number) : 0;
         $nextNumber = $lastNumber + 1;
-        return str_pad($nextNumber, 5, '0', STR_PAD_LEFT);
+        return $prefix . str_pad($nextNumber, 5, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Apply city/branch-based access control to a cheque query
+     * Returns the accessible city IDs or null if user is super admin
+     */
+    private function getAccessibleCityIdsForUser(): ?array
+    {
+        $user = auth()->user();
+        
+        if (!$user || !($user instanceof \App\Models\User) || $user->isSuperAdmin()) {
+            return null; // No filtering needed
+        }
+        
+        return $user->getAccessibleCityIds();
+    }
+
+    /**
+     * Apply city filter to a cheque query builder
+     */
+    private function applyCityFilter($query, ?array $accessibleCityIds)
+    {
+        if ($accessibleCityIds === null) {
+            return $query; // Super admin - no filter
+        }
+        
+        if (empty($accessibleCityIds)) {
+            // User has no cities - return query that matches nothing
+            return $query->whereRaw('1 = 0');
+        }
+        
+        return $query->whereHas('property', function($q) use ($accessibleCityIds) {
+            $q->whereIn('city_id', $accessibleCityIds);
+        });
     }
     /**
      * Display a listing of cheques
@@ -42,6 +84,18 @@ class ChequeController extends Controller
     {
         try {
             $user = auth()->user();
+            
+            // DEBUG: Write to file to confirm code is being executed
+            file_put_contents(storage_path('logs/cheque_debug.txt'), date('Y-m-d H:i:s') . " - ChequeController@index called\n", FILE_APPEND);
+            file_put_contents(storage_path('logs/cheque_debug.txt'), "User: " . ($user ? $user->name . " (ID: " . $user->id . ")" : "null") . "\n", FILE_APPEND);
+            
+            // DEBUG: Log user info
+            \Log::info('ChequeController@index - User check', [
+                'user_id' => $user ? $user->id : null,
+                'user_name' => $user ? $user->name : null,
+                'is_user_model' => $user instanceof \App\Models\User,
+                'is_super_admin' => $user && $user instanceof \App\Models\User ? $user->isSuperAdmin() : 'N/A'
+            ]);
             
             $query = Cheque::with(['contract', 'tenant', 'property.owner', 'unit']);
 
@@ -55,8 +109,15 @@ class ChequeController extends Controller
             if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
                 $accessibleCityIds = $user->getAccessibleCityIds();
                 
+                // DEBUG: Log accessible cities
+                \Log::info('ChequeController@index - City filter', [
+                    'user_id' => $user->id,
+                    'accessible_city_ids' => $accessibleCityIds
+                ]);
+                
                 if (empty($accessibleCityIds)) {
                     // User has no cities assigned, return empty result
+                    \Log::info('ChequeController@index - No cities, returning empty');
                     return response()->json([
                         'success' => true,
                         'data' => [],
@@ -73,6 +134,14 @@ class ChequeController extends Controller
                 $query->whereHas('property', function($q) use ($accessibleCityIds) {
                     $q->whereIn('city_id', $accessibleCityIds);
                 });
+                
+                // DEBUG: Log query
+                \Log::info('ChequeController@index - Query with filter', [
+                    'sql' => $query->toSql(),
+                    'bindings' => $query->getBindings()
+                ]);
+            } else {
+                \Log::info('ChequeController@index - No filter applied (super admin or no user)');
             }
 
             // Apply filters
@@ -1109,6 +1178,22 @@ class ChequeController extends Controller
                 }
             }
             
+            // Build remarks string - include replacement cheque number if available
+            $remarks = $reason;
+            $replacedChequeNumber = null;
+            $replacedChequeDueDate = null;
+            $replacedChequeBankName = null;
+            
+            if ($reason === 'Replaced cheque' && $replacementData) {
+                $replacedChequeNumber = $replacementData['replacedChequeNumber'] ?? null;
+                $replacedChequeDueDate = $replacementData['replacedChequeDueDate'] ?? null;
+                $replacedChequeBankName = $replacementData['replacedChequeBankName'] ?? null;
+                
+                if ($replacedChequeNumber) {
+                    $remarks = "Status changed from {$cheque->status} to cancelled: {$reason}";
+                }
+            }
+            
             $cheque->transitionTo(
                 Cheque::STATUS_CANCELLED,
                 Auth::id() ?? 1,
@@ -1116,7 +1201,8 @@ class ChequeController extends Controller
                 [
                     'reason' => $reason,
                     'notes' => $notes,
-                    'remarks' => $reason
+                    'remarks' => $remarks,
+                    'replacement_cheque_number' => $replacedChequeNumber
                 ]
             );
             
@@ -1129,12 +1215,7 @@ class ChequeController extends Controller
             $receiptNumber = null;
             
             // If reason is "Replaced cheque", create a new cheque
-            if ($reason === 'Replaced cheque' && $replacementData) {
-                $replacedChequeNumber = $replacementData['replacedChequeNumber'] ?? null;
-                $replacedChequeDueDate = $replacementData['replacedChequeDueDate'] ?? null;
-                $replacedChequeBankName = $replacementData['replacedChequeBankName'] ?? null;
-
-                if ($replacedChequeNumber && $replacedChequeDueDate && $replacedChequeBankName) {
+            if ($reason === 'Replaced cheque' && $replacementData && $replacedChequeNumber && $replacedChequeDueDate && $replacedChequeBankName) {
                     // Create new cheque with replacement details
                     // Modify fee_item to avoid unique constraint violation
                     $originalFeeItem = $cheque->fee_item ?? 'Rent Payment';
@@ -1166,6 +1247,9 @@ class ChequeController extends Controller
                     ];
 
                     $newCheque = Cheque::create($newChequeData);
+                    
+                    // Update original cheque's replaced field with the new cheque number
+                    $cheque->update(['replaced' => $newCheque->cheque_number]);
 
                     // Add comment to contract (no receipt voucher for replaced cheque - no financial impact)
                     if ($cheque->contract_id) {
@@ -1201,7 +1285,6 @@ class ChequeController extends Controller
                             ]);
                         }
                     }
-                }
             }
             
             // If reason is "Replaced Cash", create a receipt voucher (only for remaining amount if any)
@@ -1215,11 +1298,23 @@ class ChequeController extends Controller
                 if ($amountToReceipt > 0 && $cheque->contract_id) {
                             $contract = Contract::find($cheque->contract_id);
                             if ($contract) {
+                                // Determine branch_id from contract's property
+                                $branchId = null;
+                                if ($contract->property_id) {
+                                    $property = \App\Models\Property::find($contract->property_id);
+                                    if ($property && $property->city && $property->city->branch_id) {
+                                        $branchId = $property->city->branch_id;
+                                    }
+                                }
+                                if (!$branchId) {
+                                    $branchId = auth()->user()->branch_id ?? 1;
+                                }
+                                
                                 // Generate receipt number
-                                $receiptNumber = \App\Models\Payable::generateReceiptNumber();
+                                $receiptNumber = \App\Models\Payable::generateReceiptNumber($branchId);
                                 
                                 // Create receipt voucher
-                                $voucherNumber = $this->generateVoucherNumber();
+                                $voucherNumber = $this->generateVoucherNumber($branchId);
                                 
                                 $receiptVoucher = FinancialVoucher::create([
                                     'voucher_number' => $voucherNumber,
@@ -1335,7 +1430,7 @@ class ChequeController extends Controller
     {
         $validator = Validator::make($request->all(), [
             'submitted_to_bank' => 'required|string',
-            'handed_over_to' => 'required|string',
+            'handed_over_to' => 'nullable|string',
             'date' => 'required|date'
         ]);
 
@@ -1360,15 +1455,21 @@ class ChequeController extends Controller
 
             DB::beginTransaction();
 
+            $handedOverTo = $request->get('handed_over_to');
+            $remarks = "Submitted to bank: {$request->get('submitted_to_bank')}";
+            if ($handedOverTo) {
+                $remarks .= ", Handed over to: {$handedOverTo}";
+            }
+
             $cheque->transitionTo(
                 Cheque::STATUS_SUBMITTED,
                 Auth::id() ?? 1,
                 Auth::user()->name ?? 'System',
                 [
                     'submitted_to_bank' => $request->get('submitted_to_bank'),
-                    'handed_over_to' => $request->get('handed_over_to'),
+                    'handed_over_to' => $handedOverTo,
                     'date' => $request->get('date'),
-                    'remarks' => "Submitted to bank: {$request->get('submitted_to_bank')}, Handed over to: {$request->get('handed_over_to')}"
+                    'remarks' => $remarks
                 ]
             );
 
@@ -1555,7 +1656,7 @@ class ChequeController extends Controller
 
             // Format events for timeline
             $timeline = $cheque->events->map(function($event) {
-                return [
+                $data = [
                     'id' => $event->id,
                     'type' => $event->event_type,
                     'timestamp' => $event->timestamp->format('Y-m-d H:i:s'),
@@ -1564,8 +1665,21 @@ class ChequeController extends Controller
                     'user_id' => $event->user_id,
                     'user_name' => $event->user_name,
                     'remarks' => $event->remarks,
+                    'replacement_cheque_number' => $event->replacement_cheque_number,
                     'relative_time' => $event->timestamp->diffForHumans()
                 ];
+                
+                // Include receipt voucher information if available
+                if ($event->receipt_voucher_id && $event->receiptVoucher) {
+                    $data['receipt_voucher'] = [
+                        'id' => $event->receiptVoucher->id,
+                        'voucher_number' => $event->receiptVoucher->voucher_number,
+                        'receipt_number' => $event->receiptVoucher->receipt_number,
+                        'amount' => $event->receiptVoucher->amount
+                    ];
+                }
+                
+                return $data;
             });
 
             return response()->json([
@@ -1737,10 +1851,7 @@ class ChequeController extends Controller
                 $remarks .= " - " . $request->get('notes');
             }
 
-            // Log the partial payment event
-            $cheque->logEvent(Cheque::EVENT_PARTIAL_PAYMENT, Auth::id() ?? 1, Auth::user()->name ?? 'System', $remarks);
-
-            // Create receipt voucher for partial payment
+            // Create receipt voucher for partial payment (before logging event so we can link it)
             // Map payment method from request to voucher format
             $paymentMethodMap = [
                 'cash' => 'CASH',
@@ -1756,8 +1867,27 @@ class ChequeController extends Controller
                 $bankAccount = ($cheque->account_number ?? '') . ' - ' . ($cheque->bank_name ?? '');
             }
             
+            // Determine branch_id from cheque's contract
+            $branchId = null;
+            if ($cheque->contract_id) {
+                $contract = \App\Models\Contract::find($cheque->contract_id);
+                if ($contract && $contract->property_id) {
+                    $property = \App\Models\Property::find($contract->property_id);
+                    // Use city_id to load City model (not the city string field)
+                    if ($property && $property->city_id) {
+                        $city = \App\Models\City::find($property->city_id);
+                        if ($city && $city->branch_id) {
+                            $branchId = $city->branch_id;
+                        }
+                    }
+                }
+            }
+            if (!$branchId) {
+                $branchId = auth()->user()->branch_id ?? 1;
+            }
+            
             // Create receipt voucher
-            $voucherNumber = $this->generateVoucherNumber();
+            $voucherNumber = $this->generateVoucherNumber($branchId);
             $receiptVoucher = FinancialVoucher::create([
                 'voucher_number' => $voucherNumber,
                 'voucher_type' => 'RECEIPT',
@@ -1774,7 +1904,7 @@ class ChequeController extends Controller
                 'unit_number' => $cheque->unit_number ?? 'Unknown',
                 'bank_account' => $bankAccount,
                 'notes' => $request->has('notes') ? "Partial payment for cheque #{$cheque->cheque_number}. {$request->get('notes')}" : "Partial payment for cheque #{$cheque->cheque_number}",
-                'receipt_number' => \App\Models\Payable::generateReceiptNumber(),
+                'receipt_number' => \App\Models\Payable::generateReceiptNumber($branchId),
                 'status' => 'POSTED',
                 'approval_status' => 'APPROVED',
                 'created_by' => Auth::id() ?? 1
@@ -1796,6 +1926,9 @@ class ChequeController extends Controller
                 'cheque_id' => $cheque->id,
                 'amount' => $partialAmount
             ]);
+
+            // Log the partial payment event with receipt voucher link
+            $cheque->logEvent(Cheque::EVENT_PARTIAL_PAYMENT, Auth::id() ?? 1, Auth::user()->name ?? 'System', $remarks, $receiptVoucher->id);
 
             DB::commit();
 
@@ -1863,59 +1996,59 @@ class ChequeController extends Controller
         try {
             $dateFrom = $request->get('date_from');
             $dateTo = $request->get('date_to');
-
-            $query = Cheque::query();
             
-            if ($dateFrom) {
-                $query->whereDate('created_at', '>=', $dateFrom);
-            }
-            if ($dateTo) {
-                $query->whereDate('created_at', '<=', $dateTo);
-            }
+            // Get accessible city IDs for current user
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
 
-            // Basic statistics
-            $totalCheques = Cheque::count();
-            $totalAmount = Cheque::sum('amount');
-            $clearedCount = Cheque::cleared()->count();
-            $clearedAmount = Cheque::cleared()->sum('amount');
-            $bouncedCount = Cheque::bounced()->count();
-            $bouncedAmount = Cheque::bounced()->sum('amount');
-            $onHoldCount = Cheque::onHold()->count();
-            $onHoldAmount = Cheque::onHold()->sum('amount');
-            $overdueCount = Cheque::overdue()->count();
-            $overdueAmount = Cheque::overdue()->sum('amount');
+            // Helper function to create filtered query
+            $createFilteredQuery = function() use ($accessibleCityIds) {
+                $query = Cheque::query();
+                return $this->applyCityFilter($query, $accessibleCityIds);
+            };
 
-            // Partial payment statistics
-            $partialPaymentCount = Cheque::where('replacement_status', Cheque::REPLACEMENT_PARTIAL)->count();
-            $partialPaymentAmount = Cheque::where('replacement_status', Cheque::REPLACEMENT_PARTIAL)->sum('partial_paid_amount');
-            $totalPartialPaid = Cheque::whereNotNull('partial_paid_amount')->where('partial_paid_amount', '>', 0)->sum('partial_paid_amount');
+            // Basic statistics with city filter
+            $totalCheques = $createFilteredQuery()->count();
+            $totalAmount = $createFilteredQuery()->sum('amount');
+            $clearedCount = $createFilteredQuery()->cleared()->count();
+            $clearedAmount = $createFilteredQuery()->cleared()->sum('amount');
+            $bouncedCount = $createFilteredQuery()->bounced()->count();
+            $bouncedAmount = $createFilteredQuery()->bounced()->sum('amount');
+            $onHoldCount = $createFilteredQuery()->onHold()->count();
+            $onHoldAmount = $createFilteredQuery()->onHold()->sum('amount');
+            $overdueCount = $createFilteredQuery()->overdue()->count();
+            $overdueAmount = $createFilteredQuery()->overdue()->sum('amount');
 
-            // Recovery statistics
-            $bouncedWithPartial = Cheque::bounced()->whereNotNull('partial_paid_amount')->where('partial_paid_amount', '>', 0)->count();
-            $bouncedRecoveredAmount = Cheque::bounced()->whereNotNull('partial_paid_amount')->where('partial_paid_amount', '>', 0)->sum('partial_paid_amount');
+            // Partial payment statistics with city filter
+            $partialPaymentCount = $createFilteredQuery()->where('replacement_status', Cheque::REPLACEMENT_PARTIAL)->count();
+            $partialPaymentAmount = $createFilteredQuery()->where('replacement_status', Cheque::REPLACEMENT_PARTIAL)->sum('partial_paid_amount');
+            $totalPartialPaid = $createFilteredQuery()->whereNotNull('partial_paid_amount')->where('partial_paid_amount', '>', 0)->sum('partial_paid_amount');
+
+            // Recovery statistics with city filter
+            $bouncedWithPartial = $createFilteredQuery()->bounced()->whereNotNull('partial_paid_amount')->where('partial_paid_amount', '>', 0)->count();
+            $bouncedRecoveredAmount = $createFilteredQuery()->bounced()->whereNotNull('partial_paid_amount')->where('partial_paid_amount', '>', 0)->sum('partial_paid_amount');
             $recoveryRate = $bouncedAmount > 0 ? ($bouncedRecoveredAmount / $bouncedAmount) * 100 : 0;
 
             // Calculate rates
             $clearanceRate = $totalCheques > 0 ? ($clearedCount / $totalCheques) * 100 : 0;
             $bounceRate = $totalCheques > 0 ? ($bouncedCount / $totalCheques) * 100 : 0;
 
-            // Top problem tenants (most bounced cheques)
-            $topProblemTenants = Cheque::bounced()
+            // Top problem tenants (most bounced cheques) with city filter
+            $topProblemTenantsQuery = $createFilteredQuery()->bounced()
                 ->select('tenant_id', 'tenant_name', DB::raw('COUNT(*) as bounce_count'), DB::raw('SUM(amount) as bounce_amount'))
                 ->whereNotNull('tenant_id')
                 ->groupBy('tenant_id', 'tenant_name')
                 ->orderBy('bounce_count', 'desc')
-                ->limit(10)
-                ->get();
+                ->limit(10);
+            $topProblemTenants = $topProblemTenantsQuery->get();
 
-            // Top problem banks (most bounced cheques)
-            $topProblemBanks = Cheque::bounced()
+            // Top problem banks (most bounced cheques) with city filter
+            $topProblemBanksQuery = $createFilteredQuery()->bounced()
                 ->select('bank_name', DB::raw('COUNT(*) as bounce_count'), DB::raw('SUM(amount) as bounce_amount'))
                 ->whereNotNull('bank_name')
                 ->groupBy('bank_name')
                 ->orderBy('bounce_count', 'desc')
-                ->limit(5)
-                ->get();
+                ->limit(5);
+            $topProblemBanks = $topProblemBanksQuery->get();
 
             return response()->json([
                 'success' => true,
@@ -1972,6 +2105,10 @@ class ChequeController extends Controller
             $status = $request->get('status'); // all, pending, partial, replaced
 
             $query = Cheque::bounced()->with(['contract', 'tenant', 'property', 'unit']);
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereDate('bounce_date', '>=', $dateFrom);
@@ -2065,6 +2202,10 @@ class ChequeController extends Controller
                 ->with(['contract', 'tenant', 'property', 'unit', 'events' => function($q) {
                     $q->where('event_type', Cheque::EVENT_PARTIAL_PAYMENT)->orderBy('timestamp', 'desc');
                 }]);
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereHas('events', function($q) use ($dateFrom) {
@@ -2150,8 +2291,12 @@ class ChequeController extends Controller
         try {
             $dateFrom = $request->get('date_from');
             $dateTo = $request->get('date_to');
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
 
             $query = Cheque::query();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereDate('created_at', '>=', $dateFrom);
@@ -2161,7 +2306,9 @@ class ChequeController extends Controller
             }
 
             // Get distribution by status
-            $statusDistribution = $query->select('status', DB::raw('COUNT(*) as count'), DB::raw('SUM(amount) as total_amount'))
+            $statusQuery = Cheque::query();
+            $this->applyCityFilter($statusQuery, $accessibleCityIds);
+            $statusDistribution = $statusQuery->select('status', DB::raw('COUNT(*) as count'), DB::raw('SUM(amount) as total_amount'))
                 ->groupBy('status')
                 ->get()
                 ->map(function ($item) {
@@ -2173,8 +2320,9 @@ class ChequeController extends Controller
                 });
 
             // Get replacement status distribution
-            $replacementDistribution = Cheque::select('replacement_status', DB::raw('COUNT(*) as count'), DB::raw('SUM(partial_paid_amount) as total_paid'))
-                ->whereNotNull('replacement_status')
+            $replacementQuery = Cheque::whereNotNull('replacement_status');
+            $this->applyCityFilter($replacementQuery, $accessibleCityIds);
+            $replacementDistribution = $replacementQuery->select('replacement_status', DB::raw('COUNT(*) as count'), DB::raw('SUM(partial_paid_amount) as total_paid'))
                 ->groupBy('replacement_status')
                 ->get()
                 ->map(function ($item) {
@@ -2235,6 +2383,10 @@ class ChequeController extends Controller
             $status = $request->get('status'); // all, overdue, on_hold, bounced
 
             $query = Cheque::query();
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereDate('due_date', '>=', $dateFrom);
@@ -2369,6 +2521,10 @@ class ChequeController extends Controller
 
             $query = Cheque::whereNotNull('tenant_id')
                 ->with(['contract', 'tenant', 'property', 'unit']);
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereDate('created_at', '>=', $dateFrom);
@@ -2492,12 +2648,18 @@ class ChequeController extends Controller
             $dateTo = $request->get('date_to');
             $status = $request->get('status'); // all, pending, partial, replaced
 
-            $query = Cheque::whereNotNull('replacement_status')
-                ->orWhere(function($q) {
-                    $q->where('status', Cheque::STATUS_BOUNCED)
-                      ->whereNull('replacement_status');
+            $query = Cheque::where(function($q) {
+                    $q->whereNotNull('replacement_status')
+                      ->orWhere(function($q2) {
+                          $q2->where('status', Cheque::STATUS_BOUNCED)
+                             ->whereNull('replacement_status');
+                      });
                 })
                 ->with(['contract', 'tenant', 'property', 'unit']);
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereDate('bounce_date', '>=', $dateFrom);
@@ -2590,6 +2752,10 @@ class ChequeController extends Controller
             $dateTo = $request->get('date_to');
 
             $query = Cheque::query();
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereDate('created_at', '>=', $dateFrom);
@@ -2729,6 +2895,10 @@ class ChequeController extends Controller
             $dateTo = $request->get('date_to');
 
             $query = Cheque::onHold()->with(['contract', 'tenant', 'property', 'unit']);
+            
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            $this->applyCityFilter($query, $accessibleCityIds);
 
             if ($dateFrom) {
                 $query->whereDate('hold_date', '>=', $dateFrom);
@@ -3073,11 +3243,25 @@ class ChequeController extends Controller
     public function editHistoryReport(Request $request): JsonResponse
     {
         try {
+            // Apply city/branch filter
+            $accessibleCityIds = $this->getAccessibleCityIdsForUser();
+            
             $query = \App\Models\ChequeEvent::with(['cheque' => function($q) {
                 $q->with(['property', 'unit', 'tenant']);
             }])
             ->where('event_type', 'update')
             ->orderBy('timestamp', 'desc');
+            
+            // Filter by accessible cities through cheque->property relationship
+            if ($accessibleCityIds !== null) {
+                if (empty($accessibleCityIds)) {
+                    $query->whereRaw('1 = 0');
+                } else {
+                    $query->whereHas('cheque.property', function($q) use ($accessibleCityIds) {
+                        $q->whereIn('city_id', $accessibleCityIds);
+                    });
+                }
+            }
 
             // Apply filters
             if ($request->has('date_from') && $request->date_from) {

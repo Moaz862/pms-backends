@@ -9,6 +9,8 @@ use App\Http\Resources\PropertyCollection;
 use App\Http\Resources\PropertyResource;
 use App\Models\Property;
 use App\Models\City;
+use App\Models\ChartOfAccount;
+use App\Services\PropertyBankAccountService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -33,7 +35,7 @@ class PropertyController extends Controller
             ]);
             
             $query = Property::query()
-                ->with(['owner.bankAccounts', 'realEstate.bankAccounts', 'serviceProvider.bankAccounts', 'units', 'city.branch'])
+                ->with(['owner.bankAccounts', 'realEstate.bankAccounts', 'serviceProvider.bankAccounts', 'units', 'city.branch', 'bankAccount'])
                 ->withCount([
                     'units',
                     'units as available_units_count' => function ($query) {
@@ -203,7 +205,7 @@ class PropertyController extends Controller
     public function show(string $id): JsonResponse
     {
         try {
-            $property = Property::with(['owner.bankAccounts', 'realEstate.bankAccounts', 'serviceProvider.bankAccounts', 'units'])
+            $property = Property::with(['owner.bankAccounts', 'realEstate.bankAccounts', 'serviceProvider.bankAccounts', 'units', 'ownerRevenueAccount', 'bankAccount'])
                 ->withCount([
                     'units',
                     'units as available_units_count' => function ($query) {
@@ -253,7 +255,7 @@ class PropertyController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Property updated successfully',
-                'data' => new PropertyResource($property->load(['owner.bankAccounts', 'realEstate.bankAccounts', 'serviceProvider.bankAccounts'])),
+                'data' => new PropertyResource($property->load(['owner.bankAccounts', 'realEstate.bankAccounts', 'serviceProvider.bankAccounts', 'bankAccount'])),
             ]);
 
         } catch (ModelNotFoundException $e) {
@@ -350,26 +352,31 @@ class PropertyController extends Controller
                     $query->where('city_id', $cityId);
                 }
             } else {
-                // City filter is a string (city name), find city_id
-                $city = City::whereRaw('LOWER(TRIM(name)) = LOWER(?)', [trim($cityFilter)])->first();
-                if ($city) {
-                    $cityId = $city->id;
+                // City filter is a string (city name), find matching city IDs (partial match)
+                $cities = City::where('name', 'LIKE', '%' . $cityFilter . '%')->get();
+                
+                if ($cities->isNotEmpty()) {
+                    $cityIds = $cities->pluck('id')->toArray();
                     
-                    // If user is authenticated and not super admin, ensure city is accessible
+                    // If user is authenticated and not super admin, filter by accessible cities
                     if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
                         $accessibleCityIds = $user->getAccessibleCityIds();
-                        if (in_array($cityId, $accessibleCityIds)) {
-                            $query->where('city_id', $cityId);
+                        
+                        // Intersect matching cities with accessible cities
+                        $allowedCityIds = array_intersect($cityIds, $accessibleCityIds);
+                        
+                        if (!empty($allowedCityIds)) {
+                            $query->whereIn('city_id', array_values($allowedCityIds));
                         } else {
-                            // City not accessible, return empty
+                            // No accessible cities match the search, return empty
                             $query->whereRaw('1 = 0');
                         }
                     } else {
                         // Super admin or no user - apply filter normally
-                        $query->where('city_id', $cityId);
+                        $query->whereIn('city_id', $cityIds);
                     }
                 } else {
-                    // City not found, return empty
+                    // No cities found matching the search, return empty
                     $query->whereRaw('1 = 0');
                 }
             }
@@ -471,6 +478,268 @@ class PropertyController extends Controller
         // Secondary sort by name for consistent results
         if ($sortBy !== 'name') {
             $query->orderBy('name', 'asc');
+        }
+    }
+
+    /**
+     * Create a new bank account for a property.
+     * POST /properties/{id}/create-bank-account
+     * 
+     * @param Property $property
+     * @param Request $request
+     * @param PropertyBankAccountService $bankAccountService
+     * @return JsonResponse
+     */
+    public function createBankAccount(Property $property, Request $request, PropertyBankAccountService $bankAccountService): JsonResponse
+    {
+        try {
+            $user = auth()->user();
+            
+            if (!$user) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Unauthorized',
+                    'error' => 'User not authenticated'
+                ], 401);
+            }
+
+            // Get user's branch - use default branch or from request
+            $branchId = $request->input('branch_id') ?? $user->getDefaultBranchId();
+            
+            if (!$branchId) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Branch not found',
+                    'error' => 'User has no assigned branch'
+                ], 400);
+            }
+
+            // Check if user has access to this branch
+            if (!$user->isSuperAdmin() && !$user->hasAccessToBranch($branchId)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Access denied',
+                    'error' => 'You do not have access to this branch'
+                ], 403);
+            }
+
+            // Create or get existing bank account
+            $bankAccount = $bankAccountService->getOrCreateForBranch($property, $branchId);
+            
+            if (!$bankAccount) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Failed to create bank account',
+                    'error' => 'Could not create bank account. Ensure property has an owner and COA is properly configured.'
+                ], 500);
+            }
+
+            // Assign the bank account to the property
+            $property->bank_account_id = $bankAccount->id;
+            $property->save();
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Bank account created and assigned successfully',
+                'data' => [
+                    'id' => $bankAccount->id,
+                    'name' => $bankAccount->account_name,
+                    'code' => $bankAccount->account_code,
+                    'branch_id' => $bankAccount->branch_id
+                ]
+            ], 201);
+
+        } catch (\Exception $e) {
+            Log::error('Error creating bank account for property: ' . $e->getMessage(), [
+                'property_id' => $property->id,
+                'exception' => $e
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to create bank account',
+                'error' => config('app.debug') ? $e->getMessage() : 'An error occurred'
+            ], 500);
+        }
+    }
+
+    /**
+     * Get available bank accounts for a branch.
+     * GET /properties/bank-accounts
+     * 
+     * @param Request $request
+     * @param PropertyBankAccountService $bankAccountService
+     * @return JsonResponse
+     */
+    public function getBankAccounts(Request $request, PropertyBankAccountService $bankAccountService): JsonResponse
+    {
+        try {
+            $user = auth()->user();
+            
+            if (!$user) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Unauthorized',
+                    'error' => 'User not authenticated'
+                ], 401);
+            }
+
+            // Get branch_id from request or user's default branch
+            $branchId = $request->input('branch_id') ?? $user->getDefaultBranchId();
+            
+            // For super admin without specific branch, get all bank accounts
+            if (!$branchId && $user->isSuperAdmin()) {
+                // Get all bank accounts across all branches
+                $bankAccounts = \App\Models\ChartOfAccount::where('account_type', 'asset')
+                    ->where('is_active', true)
+                    ->where(function($q) {
+                        $q->where('account_name', 'like', '%Bank%')
+                          ->orWhere('account_code', 'like', '1010-%');
+                    })
+                    ->whereNotNull('parent_account_id')
+                    ->orderBy('account_name')
+                    ->get();
+                    
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Bank accounts retrieved successfully',
+                    'data' => $bankAccounts->map(function ($account) {
+                        return [
+                            'id' => $account->id,
+                            'name' => $account->account_name,
+                            'code' => $account->account_code,
+                            'branch_id' => $account->branch_id
+                        ];
+                    })
+                ]);
+            }
+            
+            if (!$branchId) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'No branch specified',
+                    'data' => []
+                ]);
+            }
+
+            // Check if user has access to this branch
+            if (!$user->isSuperAdmin() && !$user->hasAccessToBranch($branchId)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Access denied',
+                    'error' => 'You do not have access to this branch'
+                ], 403);
+            }
+
+            // Get bank accounts for the branch
+            $bankAccounts = $bankAccountService->getBankAccountsForBranch($branchId);
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Bank accounts retrieved successfully',
+                'data' => $bankAccounts->map(function ($account) {
+                    return [
+                        'id' => $account->id,
+                        'name' => $account->account_name,
+                        'code' => $account->account_code,
+                        'branch_id' => $account->branch_id
+                    ];
+                })
+            ]);
+
+        } catch (\Exception $e) {
+            Log::error('Error fetching bank accounts: ' . $e->getMessage(), [
+                'exception' => $e
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to retrieve bank accounts',
+                'error' => config('app.debug') ? $e->getMessage() : 'An error occurred'
+            ], 500);
+        }
+    }
+
+    /**
+     * Assign an existing bank account to a property.
+     * PUT /properties/{id}/assign-bank-account
+     * 
+     * @param Property $property
+     * @param Request $request
+     * @return JsonResponse
+     */
+    public function assignBankAccount(Property $property, Request $request): JsonResponse
+    {
+        try {
+            $user = auth()->user();
+            
+            if (!$user) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Unauthorized',
+                    'error' => 'User not authenticated'
+                ], 401);
+            }
+
+            $request->validate([
+                'bank_account_id' => 'nullable|integer|exists:chart_of_accounts,id'
+            ]);
+
+            $bankAccountId = $request->input('bank_account_id');
+
+            // If bank_account_id is null, remove the assignment
+            if ($bankAccountId === null) {
+                $property->bank_account_id = null;
+                $property->save();
+
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Bank account removed from property',
+                    'data' => new PropertyResource($property->load('bankAccount'))
+                ]);
+            }
+
+            // Verify the bank account exists and user has access
+            $bankAccount = ChartOfAccount::find($bankAccountId);
+            
+            if (!$bankAccount) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Bank account not found',
+                    'error' => 'The specified bank account does not exist'
+                ], 404);
+            }
+
+            // Check branch access
+            if (!$user->isSuperAdmin() && $bankAccount->branch_id && !$user->hasAccessToBranch($bankAccount->branch_id)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Access denied',
+                    'error' => 'You do not have access to this bank account\'s branch'
+                ], 403);
+            }
+
+            // Assign the bank account
+            $property->bank_account_id = $bankAccountId;
+            $property->save();
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Bank account assigned successfully',
+                'data' => new PropertyResource($property->load('bankAccount'))
+            ]);
+
+        } catch (\Exception $e) {
+            Log::error('Error assigning bank account to property: ' . $e->getMessage(), [
+                'property_id' => $property->id,
+                'exception' => $e
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to assign bank account',
+                'error' => config('app.debug') ? $e->getMessage() : 'An error occurred'
+            ], 500);
         }
     }
 }

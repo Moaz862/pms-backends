@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Http\Controllers\API;
+namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Cheque;
@@ -573,8 +573,24 @@ class IssuedChequeController extends Controller
                         $contact = \App\Models\Contact::where('name', $vendorName)->first();
                         $contractorId = $contact ? $contact->id : null;
                         
+                        // Determine branch_id from cheque's property
+                        $branchId = null;
+                        if ($cheque->property_id) {
+                            $property = \App\Models\Property::find($cheque->property_id);
+                            if ($property && $property->city && $property->city->branch_id) {
+                                $branchId = $property->city->branch_id;
+                            }
+                        }
+                        // Fallback to user's default branch if no property branch found
+                        if (!$branchId && auth()->user()) {
+                            $branchId = auth()->user()->branch_id ?? 1;
+                        }
+                        if (!$branchId) {
+                            $branchId = 1; // Ultimate fallback
+                        }
+                        
                         // Generate receipt number (sequential across both Payables and FinancialVoucher)
-                        $receiptNumber = \App\Models\Payable::generateReceiptNumber();
+                        $receiptNumber = \App\Models\Payable::generateReceiptNumber($branchId);
                         
                         // Generate voucher number for Payable (PV-YYYY-XXX)
                         $voucherNumber = \App\Models\Payable::generateVoucherNumber();
@@ -603,7 +619,8 @@ class IssuedChequeController extends Controller
                             'approval_status' => 'APPROVED', // Auto-approve since cheque is cleared
                             'approved_by' => auth()->id(),
                             'approved_at' => now(),
-                            'created_by' => auth()->id() ?? 1
+                            'created_by' => auth()->id() ?? 1,
+                            'branch_id' => $branchId
                         ]);
                         
                         // Create journal entry if accounts are provided
@@ -682,7 +699,23 @@ class IssuedChequeController extends Controller
                         $contact = \App\Models\Contact::where('name', $vendorName)->first();
                         $contractorId = $contact ? $contact->id : null;
                         
-                        $receiptNumber = \App\Models\Payable::generateReceiptNumber();
+                        // Determine branch_id from cheque's property
+                        $branchId = null;
+                        if ($cheque->property_id) {
+                            $property = \App\Models\Property::find($cheque->property_id);
+                            if ($property && $property->city && $property->city->branch_id) {
+                                $branchId = $property->city->branch_id;
+                            }
+                        }
+                        // Fallback to user's default branch if no property branch found
+                        if (!$branchId && auth()->user()) {
+                            $branchId = auth()->user()->branch_id ?? 1;
+                        }
+                        if (!$branchId) {
+                            $branchId = 1; // Ultimate fallback
+                        }
+                        
+                        $receiptNumber = \App\Models\Payable::generateReceiptNumber($branchId);
                         $voucherNumber = \App\Models\Payable::generateVoucherNumber();
                         
                         $paymentVoucher = \App\Models\Payable::create([
@@ -709,7 +742,8 @@ class IssuedChequeController extends Controller
                             'approval_status' => 'APPROVED', // Auto-approve since cheque is cleared
                             'approved_by' => auth()->id(),
                             'approved_at' => now(),
-                            'created_by' => auth()->id() ?? 1
+                            'created_by' => auth()->id() ?? 1,
+                            'branch_id' => $branchId
                         ]);
                         
                         // Create journal entry if accounts are provided

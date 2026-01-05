@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Http\Controllers\API;
+namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\City;
@@ -8,6 +8,7 @@ use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\Log;
 
 class CityController extends Controller
 {
@@ -235,12 +236,21 @@ class CityController extends Controller
      */
     public function assignCitiesToUser(Request $request, $userId): JsonResponse
     {
+        Log::info('CityController::assignCitiesToUser - Request received', [
+            'user_id' => $userId,
+            'request_data' => $request->all(),
+            'city_ids' => $request->city_ids
+        ]);
+
         $validator = Validator::make($request->all(), [
             'city_ids' => 'required|array',
             'city_ids.*' => 'exists:cities,id',
         ]);
 
         if ($validator->fails()) {
+            Log::warning('CityController::assignCitiesToUser - Validation failed', [
+                'errors' => $validator->errors()
+            ]);
             return response()->json([
                 'success' => false,
                 'message' => 'Validation failed',
@@ -250,7 +260,22 @@ class CityController extends Controller
 
         try {
             $user = User::findOrFail($userId);
-            $user->cities()->sync($request->city_ids);
+            
+            Log::info('CityController::assignCitiesToUser - Before sync', [
+                'user_id' => $user->id,
+                'current_cities' => $user->cities()->pluck('cities.id')->toArray(),
+                'new_cities' => $request->city_ids
+            ]);
+
+            $syncResult = $user->cities()->sync($request->city_ids);
+            
+            Log::info('CityController::assignCitiesToUser - After sync', [
+                'sync_result' => $syncResult,
+                'updated_cities' => $user->cities()->pluck('cities.id')->toArray()
+            ]);
+
+            // Refresh the user to get updated relationship
+            $user->load('cities');
 
             return response()->json([
                 'success' => true,
@@ -258,6 +283,10 @@ class CityController extends Controller
                 'data' => $user->cities
             ]);
         } catch (\Exception $e) {
+            Log::error('CityController::assignCitiesToUser - Exception', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to assign cities',

@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Http\Controllers\API;
+namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\PaymentCategory;
@@ -54,12 +54,20 @@ class PaymentCategoryController extends Controller
     /**
      * Store a newly created payment category.
      */
+    /**
+     * Store a newly created payment category.
+     */
     public function store(Request $request): JsonResponse
     {
         $validator = Validator::make($request->all(), [
             'name' => 'required|string|max:255|unique:payment_categories,name',
             'account_code' => 'required|string|max:10',
             'account_name' => 'required|string|max:255',
+            'routing_type' => 'nullable|in:PAYABLE,PAYOUT',
+            'payable_type' => 'nullable|in:VENDOR_INVOICE,OWNER_DISTRIBUTION,TENANT_REFUND,EMPLOYEE_ADVANCE',
+            'requires_settlement' => 'boolean',
+            'description' => 'nullable|string',
+            'display_order' => 'integer',
             'is_active' => 'boolean',
         ]);
 
@@ -76,7 +84,12 @@ class PaymentCategoryController extends Controller
                 'name' => $request->name,
                 'account_code' => $request->account_code,
                 'account_name' => $request->account_name,
-                'is_active' => $request->input('is_active', true),
+                'routing_type' => $request->routing_type ?? 'PAYOUT',
+                'payable_type' => $request->payable_type,
+                'requires_settlement' => $request->boolean('requires_settlement'),
+                'description' => $request->description,
+                'display_order' => $request->display_order ?? 0,
+                'is_active' => $request->boolean('is_active', true),
             ]);
 
             return response()->json([
@@ -126,6 +139,11 @@ class PaymentCategoryController extends Controller
             'name' => 'sometimes|required|string|max:255|unique:payment_categories,name,' . $id,
             'account_code' => 'sometimes|required|string|max:10',
             'account_name' => 'sometimes|required|string|max:255',
+            'routing_type' => 'nullable|in:PAYABLE,PAYOUT',
+            'payable_type' => 'nullable|in:VENDOR_INVOICE,OWNER_DISTRIBUTION,TENANT_REFUND,EMPLOYEE_ADVANCE',
+            'requires_settlement' => 'boolean',
+            'description' => 'nullable|string',
+            'display_order' => 'integer',
             'is_active' => 'boolean',
         ]);
 
@@ -140,7 +158,29 @@ class PaymentCategoryController extends Controller
         try {
             $paymentCategory = PaymentCategory::findOrFail($id);
 
-            $updateData = $request->only(['name', 'account_code', 'account_name', 'is_active']);
+            // Use only() to get validated fields that are present in the request
+            // This prevents overwriting fields with null if they are not provided (though update usually uses all fields from form)
+            // But we specifically want to capture the new fields now.
+            $updateData = $request->only([
+                'name', 
+                'account_code', 
+                'account_name', 
+                'routing_type',
+                'payable_type',
+                'requires_settlement',
+                'description',
+                'display_order',
+                'is_active'
+            ]);
+            
+            // Handle booleans explicitly if needed, but only if present in request (update usually sends everything)
+            if ($request->has('requires_settlement')) {
+                $updateData['requires_settlement'] = $request->boolean('requires_settlement');
+            }
+            if ($request->has('is_active')) {
+                $updateData['is_active'] = $request->boolean('is_active');
+            }
+
             $paymentCategory->update($updateData);
 
             return response()->json([

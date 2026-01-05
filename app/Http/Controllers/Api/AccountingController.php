@@ -3,6 +3,8 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\Traits\AppliesAccessControl;
+use App\Http\Traits\LogsFinancialActivity;
 use App\Models\ChartOfAccount;
 use App\Models\JournalEntry;
 use App\Models\JournalEntryLine;
@@ -22,6 +24,8 @@ use App\Models\FinanceAuditLog;
 
 class AccountingController extends Controller
 {
+    use AppliesAccessControl, LogsFinancialActivity;
+    
     protected $accountingService;
     protected $receiptService;
     protected $contractService;
@@ -55,114 +59,6 @@ class AccountingController extends Controller
                     $query->whereHas('contract.property', function($q) use ($user) {
                         $q->where('owner_id', $user->contact_id);
                     });
-                }
-            }
-        }
-        
-        return $query;
-    }
-
-    /**
-     * Helper method to apply city/branch filtering for financial records
-     * Supports both direct branch_id and property-based city filtering for consistency
-     */
-    private function applyCityOrBranchFilter($query, $request, $user = null, $table = 'financial_vouchers')
-    {
-        if (!$user) {
-            $user = auth()->user();
-        }
-        
-        if (!$user) {
-            return $query;
-        }
-        
-        // Super admins see all records
-        if ($user->isSuperAdmin()) {
-            return $query;
-        }
-        
-        // Get user's accessible city IDs for property-based filtering
-        $accessibleCityIds = $user->getAccessibleCityIds();
-        
-        if (empty($accessibleCityIds)) {
-            // User has no city access - show only records without property/contract assignment
-            $query->whereNull($table === 'financial_vouchers' ? 'contract_id' : 'property_id');
-            return $query;
-        }
-        
-        // Filter by:
-        // 1. Contract's property's city (for vouchers with contracts)
-        // 2. OR records without contract assignment
-        $query->where(function($q) use ($accessibleCityIds, $table) {
-            if ($table === 'financial_vouchers') {
-                // For financial vouchers - check through contract → property → city
-                $q->whereHas('contract.property', function($pq) use ($accessibleCityIds) {
-                    $pq->whereIn('city_id', $accessibleCityIds);
-                })
-                ->orWhereNull('contract_id');
-            } else {
-                // For other tables with direct property relationship
-                $q->whereHas('property', function($pq) use ($accessibleCityIds) {
-                    $pq->whereIn('city_id', $accessibleCityIds);
-                })
-                ->orWhereNull('property_id');
-            }
-        });
-        
-        return $query;
-    }
-
-    /**
-     * Helper method to apply branch filtering (for branch-specific entities like ChartOfAccounts)
-     * Only use this for entities that ONLY have branch_id without property relationships
-     */
-    private function applyBranchFilter($query, $request, $user = null)
-    {
-        if (!$user) {
-            $user = auth()->user();
-        }
-        
-        // If specific branch_id is requested, use it (if user has access)
-        if ($request->has('branch_id')) {
-            $branchId = $request->branch_id;
-            if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
-                // Check if user has access to requested branch through their cities
-                $accessibleCityIds = $user->getAccessibleCityIds();
-                if (!empty($accessibleCityIds)) {
-                    // Get branches for user's cities
-                    $cityBranches = \App\Models\City::whereIn('id', $accessibleCityIds)
-                        ->pluck('branch_id')
-                        ->unique()
-                        ->toArray();
-                    
-                    if (!in_array($branchId, $cityBranches)) {
-                        // User doesn't have access to this branch, return empty
-                        $query->whereRaw('1 = 0');
-                        return $query;
-                    }
-                }
-            }
-            $query->where('branch_id', $branchId);
-            return $query;
-        }
-        
-        // Otherwise, filter by branches of user's accessible cities
-        if ($user && $user instanceof \App\Models\User && !$user->isSuperAdmin()) {
-            $accessibleCityIds = $user->getAccessibleCityIds();
-            if (empty($accessibleCityIds)) {
-                $query->whereRaw('1 = 0');
-            } else {
-                // Get branches for user's cities
-                $cityBranches = \App\Models\City::whereIn('id', $accessibleCityIds)
-                    ->pluck('branch_id')
-                    ->unique()
-                    ->filter()
-                    ->toArray();
-                
-                if (empty($cityBranches)) {
-                    $query->whereRaw('1 = 0');
-                } else {
-                    $query->whereIn('branch_id', $cityBranches);
                 }
             }
         }
@@ -560,8 +456,16 @@ class AccountingController extends Controller
                 $query->where('source_type', $request->source_type);
             }
 
+            // Order by date (latest first), then by ID (latest first) for consistent ordering
             $entries = $query->orderBy('entry_date', 'desc')
+                            ->orderBy('id', 'desc')
                             ->paginate($request->get('per_page', 20));
+
+            // Add user-friendly type labels to each entry
+            $entries->getCollection()->transform(function ($entry) {
+                $entry->type_label = $this->getJournalEntryTypeLabel($entry->source_type);
+                return $entry;
+            });
 
             return response()->json([
                 'success' => true,
@@ -589,7 +493,7 @@ class AccountingController extends Controller
         try {
             $user = auth()->user();
             $query = FinancialVoucher::receipts()->with([
-                'journalEntry', 
+                'journalEntry.lines', 
                 'branch',
                 'contact',
                 'contract' => function($q) {
@@ -602,8 +506,8 @@ class AccountingController extends Controller
                 'createdBy'
             ]);
 
-            // Apply city/branch filtering (consistent with other modules)
-            $this->applyCityOrBranchFilter($query, $request, $user, 'financial_vouchers');
+            // Apply city/branch filtering using trait method
+            $this->applyContractCityFilter($query, $request, $user);
 
             // OPTIMIZED: Apply owner filtering for Owner users
             if ($user && $user instanceof \App\Models\User) {
@@ -672,13 +576,24 @@ class AccountingController extends Controller
                 $query->where('receipt_source_type', $request->receipt_source_type);
             }
 
+            // Filter by payment_method
+            if ($request->has('payment_method')) {
+                $query->where('payment_method', $request->payment_method);
+            }
+
+            // Filter by cheque_number (payment_reference)
+            if ($request->has('cheque_number')) {
+                $query->where('payment_reference', 'like', "%{$request->cheque_number}%");
+            }
+
             // Search by tenant or property
             if ($request->has('search')) {
                 $search = $request->search;
                 $query->where(function($q) use ($search) {
                     $q->where('receipt_from', 'like', "%{$search}%")
                       ->orWhere('property_name', 'like', "%{$search}%")
-                      ->orWhere('voucher_number', 'like', "%{$search}%");
+                      ->orWhere('voucher_number', 'like', "%{$search}%")
+                      ->orWhere('payment_reference', 'like', "%{$search}%"); // Also search cheque numbers
                 });
             }
 
@@ -1271,31 +1186,9 @@ class AccountingController extends Controller
                 ], 422);
             }
 
-            // Determine branch_id from the first account in the lines
-            $branchId = null;
-            if (!empty($request->lines)) {
-                $firstAccountId = $request->lines[0]['account_id'] ?? null;
-                if ($firstAccountId) {
-                    $firstAccount = ChartOfAccount::find($firstAccountId);
-                    if ($firstAccount && $firstAccount->branch_id) {
-                        $branchId = $firstAccount->branch_id;
-                    }
-                }
-            }
+            // Determine branch_id using helper method
+            $branchId = $this->determineBranchIdFromAccounts($request->lines);
 
-            // If branch_id still not determined, try to get from user's accessible branches
-            if (!$branchId) {
-                $user = auth()->user();
-                if ($user && $user instanceof \App\Models\User) {
-                    $accessibleBranchIds = $user->getAccessibleBranchIds();
-                    if (!empty($accessibleBranchIds)) {
-                        // Use the first accessible branch as default
-                        $branchId = $accessibleBranchIds[0];
-                    }
-                }
-            }
-
-            // If still no branch_id, this is an error
             if (!$branchId) {
                 return response()->json([
                     'success' => false,
@@ -1306,48 +1199,60 @@ class AccountingController extends Controller
                 ], 422);
             }
 
-            // Generate entry number
-            $entryNumber = $this->accountingService->generateJournalEntryNumber();
+            // USE AccountingService to create journal entry - Single source of truth
+            $journalEntry = $this->accountingService->createJournalEntry(
+                $request->source_type ?? 'MANUAL',
+                null, // No source ID for manual entries
+                $request->description,
+                $request->entry_date,
+                $branchId
+            );
 
-            // Create journal entry
-            $journalEntry = JournalEntry::create([
-                'entry_number' => $entryNumber,
-                'entry_date' => $request->entry_date,
-                'description' => $request->description,
-                'source_type' => $request->source_type ?? 'MANUAL',
-                'source_id' => null,
-                'total_debit' => $totalDebit,
-                'total_credit' => $totalCredit,
-                'is_posted' => false,
-                'posted_by' => null,
-                'posted_date' => null,
-                'created_by' => auth()->id() ?? 1,
-                'updated_by' => null,
-                'notes' => $request->notes,
-                'branch_id' => $branchId
-            ]);
+            // Set notes if provided
+            if ($request->notes) {
+                $journalEntry->notes = $request->notes;
+                $journalEntry->save();
+            }
 
-            // Create journal entry lines
-            foreach ($request->lines as $index => $lineData) {
+            // Add lines using AccountingService method
+            foreach ($request->lines as $lineData) {
                 $account = ChartOfAccount::find($lineData['account_id']);
                 if (!$account) {
                     throw new \Exception("Account not found: {$lineData['account_id']}");
                 }
 
-                JournalEntryLine::create([
-                    'journal_entry_id' => $journalEntry->id,
-                    'account_id' => $account->id,
-                    'account_code' => $account->account_code,
-                    'account_name' => $account->account_name,
-                    'debit_amount' => floatval($lineData['debit_amount'] ?? 0),
-                    'credit_amount' => floatval($lineData['credit_amount'] ?? 0),
-                    'description' => $lineData['description'] ?? ''
-                ]);
+                $this->accountingService->addJournalEntryLine(
+                    $journalEntry,
+                    $account,
+                    floatval($lineData['debit_amount'] ?? 0),
+                    floatval($lineData['credit_amount'] ?? 0),
+                    $lineData['description'] ?? ''
+                );
             }
+
+            // Post journal entry if requested (for immediate posting)
+            if ($request->input('auto_post', false)) {
+                $journalEntry->post();
+            }
+
+            // AUDIT LOG: Record journal entry creation
+            $this->logJournalEntryActivity($journalEntry, 'CREATE', [
+                'source_type' => $request->source_type ?? 'MANUAL',
+                'auto_posted' => $request->input('auto_post', false),
+                'notes' => $request->notes ?? null,
+                'line_count' => count($request->lines)
+            ]);
 
             DB::commit();
 
             $journalEntry->load(['lines.account', 'postedBy']);
+
+            Log::info('Journal entry created successfully', [
+                'journal_entry_id' => $journalEntry->id,
+                'entry_number' => $journalEntry->entry_number,
+                'total_debit' => $totalDebit,
+                'total_credit' => $totalCredit
+            ]);
 
             return response()->json([
                 'success' => true,
@@ -1372,6 +1277,37 @@ class AccountingController extends Controller
                 'trace' => config('app.debug') ? $e->getTraceAsString() : null
             ], 500);
         }
+    }
+
+    /**
+     * Helper method to determine branch ID from account lines or user
+     * 
+     * @param array $lines
+     * @return int|null
+     */
+    private function determineBranchIdFromAccounts(array $lines): ?int
+    {
+        // Try to get branch from first account
+        if (!empty($lines)) {
+            $firstAccountId = $lines[0]['account_id'] ?? null;
+            if ($firstAccountId) {
+                $firstAccount = ChartOfAccount::find($firstAccountId);
+                if ($firstAccount && $firstAccount->branch_id) {
+                    return $firstAccount->branch_id;
+                }
+            }
+        }
+
+        // Fallback to user's accessible branches
+        $user = auth()->user();
+        if ($user && $user instanceof \App\Models\User) {
+            $accessibleBranchIds = $user->getAccessibleBranchIds();
+            if (!empty($accessibleBranchIds)) {
+                return $accessibleBranchIds[0];
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1504,6 +1440,12 @@ class AccountingController extends Controller
 
             $entry->save();
 
+            // AUDIT LOG: Record journal entry update
+            $this->logJournalEntryActivity($entry, 'UPDATE', [
+                'updated_fields' => array_keys($request->only(['entry_date', 'description', 'notes', 'lines'])),
+                'lines_updated' => $request->has('lines')
+            ]);
+
             DB::commit();
 
             $entry->load(['lines.account', 'postedBy']);
@@ -1568,6 +1510,12 @@ class AccountingController extends Controller
             }
 
             $entry->post();
+
+            // AUDIT LOG: Record journal entry posting
+            $this->logJournalEntryActivity($entry, 'POST', [
+                'posted_by' => auth()->id(),
+                'posted_at' => now()->toDateTimeString()
+            ]);
 
             $entry->load(['lines.account', 'postedBy']);
 
@@ -1662,25 +1610,29 @@ class AccountingController extends Controller
                 $creditDescription = "Management income from {$voucher->fee_item}";
                 
             } else {
-                // LANDLORD fee: Post to Owner Payable account
-                if (!$contract || !isset($contract->owner_payable_account_id)) {
-                    // Fallback to old logic if no owner payable account
-                    Log::warning('No owner payable account found for contract, using default account', [
-                        'voucher_id' => $voucher->id,
-                        'contract_id' => $voucher->contract_id
-                    ]);
-                    $account = $this->accountingService->getAccountForFeeItemDynamic($voucher->fee_item, $branchId);
-                    if (!$account) {
-                        throw new \Exception("Account not found for fee item: {$voucher->fee_item}");
-                    }
-                    $creditDescription = "Income from {$voucher->fee_item}";
-                } else {
-                    // Use owner payable account
+                // LANDLORD fee: Post to Owner PAYABLE account (liability - money owed to owner)
+                if ($contract && isset($contract->owner_payable_account_id)) {
                     $account = \App\Models\ChartOfAccount::find($contract->owner_payable_account_id);
                     if (!$account) {
-                        throw new \Exception("Owner payable account not found for contract");
+                        Log::error('Owner payable account not found for contract', [
+                            'voucher_id' => $voucher->id,
+                            'voucher_number' => $voucher->voucher_number,
+                            'contract_id' => $contract->id,
+                            'contract_reference' => $contract->contract_reference,
+                            'owner_payable_account_id' => $contract->owner_payable_account_id
+                        ]);
+                        throw new \Exception("Owner payable account not found for contract {$contract->contract_reference}. Please ensure property owner has a payable account configured.");
                     }
-                    $creditDescription = "Owner rental income - {$voucher->fee_item}";
+                    $creditDescription = "Amount payable to owner - {$voucher->fee_item}";
+                } else {
+                    // No owner payable account configured - this is an error
+                    Log::error('No owner payable account configured for landlord fee', [
+                        'voucher_id' => $voucher->id,
+                        'voucher_number' => $voucher->voucher_number,
+                        'contract_id' => $voucher->contract_id,
+                        'fee_item' => $voucher->fee_item
+                    ]);
+                    throw new \Exception("No owner payable account configured for receipt {$voucher->voucher_number}. Please configure property owner in the system.");
                 }
             }
 
@@ -1731,7 +1683,6 @@ class AccountingController extends Controller
                 'approval_status' => 'APPROVED',
                 'approved_by' => auth()->id(),
                 'approved_at' => now(),
-                'approval_remarks' => $request->remarks ?? 'Approved via mark as paid'
             ]);
 
             // Audit Log
@@ -2071,5 +2022,53 @@ class AccountingController extends Controller
                 'error' => $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Get user-friendly label for journal entry source type
+     */
+    private function getJournalEntryTypeLabel(?string $sourceType): string
+    {
+        $typeMap = [
+            // Receipts (Money IN)
+            'RECEIPT_VOUCHER' => 'Receipt',
+            'RECEIPT' => 'Receipt',
+            'PDC_RECEIVED' => 'PDC Received',
+            'PDC_CLEARED' => 'PDC Cleared',
+            'PDC_REVERSED' => 'PDC Reversed',
+            
+            // Payments (Money OUT)
+            'PAYMENT_VOUCHER' => 'Payment',
+            'PAYMENT' => 'Payment',
+            'VENDOR_PAYMENT' => 'Payment',
+            'PAYABLE' => 'Payment',
+            
+            // Notes
+            'CREDIT_NOTE' => 'Credit Note',
+            'DEBIT_NOTE' => 'Debit Note',
+            
+            // Invoices
+            'VENDOR_INVOICE' => 'Invoice',
+            'INVOICE' => 'Invoice',
+            
+            // Cheques
+            'CHEQUE_BOUNCED' => 'Cheque Bounced',
+            'CHEQUE_CLEARED' => 'Cheque Cleared',
+            'ISSUED_CHEQUE_CLEARED' => 'Issued Cheque',
+            
+            // Settlements
+            'FINAL_SETTLEMENT' => 'Final Settlement',
+            'OWNER_SETTLEMENT' => 'Owner Settlement',
+            
+            // Manual entries
+            'MANUAL' => 'Manual Entry',
+            'ADJUSTMENT' => 'Adjustment',
+            'CORRECTION' => 'Correction',
+            
+            // Other
+            'OTHER' => 'Other',
+        ];
+
+        return $typeMap[$sourceType] ?? 'Manual Entry';
     }
 }

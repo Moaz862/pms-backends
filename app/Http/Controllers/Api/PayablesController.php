@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\Traits\AppliesAccessControl;
 use App\Models\Payable;
 use App\Models\FinancialVoucher;
 use App\Models\Contact;
@@ -19,59 +20,13 @@ use Illuminate\Support\Facades\Log;
 
 class PayablesController extends Controller
 {
+    use AppliesAccessControl;
+    
     protected $accountingService;
 
     public function __construct(AccountingService $accountingService)
     {
         $this->accountingService = $accountingService;
-    }
-    
-    /**
-     * Helper method to apply city-based filtering (standardized across all modules)
-     * This ensures consistent data access based on user's assigned cities
-     */
-    private function applyCityFilter($query, $request, $user = null)
-    {
-        if (!$user) {
-            $user = auth()->user();
-        }
-        
-        if (!$user) {
-            return $query;
-        }
-        
-        // Super admins see all records
-        if ($user->isSuperAdmin()) {
-            return $query;
-        }
-        
-        // Get user's accessible city IDs (consistent with Properties, Contracts, Cheques)
-        $accessibleCityIds = $user->getAccessibleCityIds();
-        
-        if (empty($accessibleCityIds)) {
-            // User has no city access, show only records without property assignment
-            $query->whereNull('property_id');
-        } else {
-            // Filter by property's city OR NULL (unassigned to any property)
-            $query->where(function($q) use ($accessibleCityIds) {
-                $q->whereHas('property', function($pq) use ($accessibleCityIds) {
-                    $pq->whereIn('city_id', $accessibleCityIds);
-                })
-                ->orWhereNull('property_id');
-            });
-        }
-        
-        return $query;
-    }
-    
-    /**
-     * @deprecated Use applyCityFilter() instead for consistency
-     * Kept for backward compatibility, redirects to applyCityFilter
-     */
-    private function applyBranchFilter($query, $request, $user = null)
-    {
-        // Redirect to new city-based filtering for consistency
-        return $this->applyCityFilter($query, $request, $user);
     }
     
     /**
@@ -111,8 +66,8 @@ class PayablesController extends Controller
             // Fetch from Payables table
             $payablesQuery = Payable::with(['contractor', 'property', 'unit', 'creator', 'updater']);
             
-            // Apply branch filtering
-            $this->applyBranchFilter($payablesQuery, $request, $user);
+            // Apply city filtering using trait method
+            $this->applyCityFilter($payablesQuery, $request, $user);
 
             // Apply filters to Payables
             if ($request->has('status') && $request->status !== 'ALL') {
@@ -391,14 +346,15 @@ class PayablesController extends Controller
             DB::beginTransaction();
 
             $data = $request->all();
-            $data['voucher_number'] = Payable::generateVoucherNumber();
-            $data['receipt_number'] = Payable::generateReceiptNumber();
-            $data['created_by'] = auth()->id();
             
             // Auto-assign branch_id from property or user's default branch
             if (!isset($data['branch_id']) || empty($data['branch_id'])) {
                 $data['branch_id'] = $this->getBranchIdForPayable($data['property_id'] ?? null);
             }
+            
+            $data['voucher_number'] = Payable::generateVoucherNumber();
+            $data['receipt_number'] = Payable::generateReceiptNumber($data['branch_id']);
+            $data['created_by'] = auth()->id() ?? 1; // Fallback to user ID 1 if not authenticated
             
             // Ensure payment_date is properly formatted
             if (isset($data['payment_date'])) {
@@ -476,53 +432,18 @@ class PayablesController extends Controller
             // No financial impact unless approved
             if ($payable->approval_status === 'APPROVED' && $payable->debit_account_id && $payable->credit_account_id) {
                 try {
-                    $contractorName = $payable->contractor ? $payable->contractor->name : 'Cash Payment';
-                    $narrative = $data['journal_narrative'] ?? "Payment to {$contractorName} - {$payable->voucher_number}";
+                    // USE AccountingService method - Single source of truth
+                    $journalEntry = $this->accountingService->createPayableJournalEntry($payable);
                     
-                    $journalEntry = $this->accountingService->createJournalEntry(
-                        'PAYABLE',
-                        $payable->id,
-                        $narrative,
-                        $payable->payment_date
-                    );
-
-                    // Add debit line (manually selected account)
-                    $this->accountingService->addJournalEntryLine(
-                        $journalEntry,
-                        $payable->debitAccount,
-                        $payable->amount,
-                        0,
-                        "Dr: {$payable->debitAccount->account_name}"
-                    );
-
-                    // Add credit line (manually selected account)
-                    $this->accountingService->addJournalEntryLine(
-                        $journalEntry,
-                        $payable->creditAccount,
-                        0,
-                        $payable->amount,
-                        "Cr: {$payable->creditAccount->account_name}"
-                    );
-
-                    // Post journal entry automatically
-                    $journalEntry->post();
-
-                    // Link payable to journal entry (if payables table has journal_entry_id column)
-                    if (DB::getSchemaBuilder()->hasColumn('payables', 'journal_entry_id')) {
+                    if ($journalEntry) {
+                        // Link payable to journal entry
                         $payable->update(['journal_entry_id' => $journalEntry->id]);
                     }
-
-                    Log::info('Journal entry created for approved payable', [
-                        'payable_id' => $payable->id,
-                        'journal_entry_id' => $journalEntry->id,
-                        'debit_account' => $payable->debitAccount->account_code . ' - ' . $payable->debitAccount->account_name,
-                        'credit_account' => $payable->creditAccount->account_code . ' - ' . $payable->creditAccount->account_name,
-                        'amount' => $payable->amount
-                    ]);
                 } catch (\Exception $jeError) {
                     // Log error but don't fail payable creation
                     Log::error('Failed to create journal entry for payable', [
                         'payable_id' => $payable->id,
+                        'voucher_number' => $payable->voucher_number,
                         'error' => $jeError->getMessage(),
                         'trace' => $jeError->getTraceAsString()
                     ]);
@@ -530,6 +451,7 @@ class PayablesController extends Controller
             } else {
                 Log::warning('Payable created without journal entry - pending approval or accounts not assigned', [
                     'payable_id' => $payable->id,
+                    'voucher_number' => $payable->voucher_number,
                     'approval_status' => $payable->approval_status,
                     'debit_account_id' => $payable->debit_account_id,
                     'credit_account_id' => $payable->credit_account_id
@@ -1197,8 +1119,8 @@ class PayablesController extends Controller
                     'current_balance' => 0,
                     'initial_amount' => 0,
                     'status' => 'ACTIVE',
-                    'created_by' => auth()->id(),
-                    'updated_by' => auth()->id()
+                    'created_by' => auth()->id() ?? 1,
+                    'updated_by' => auth()->id() ?? 1
                 ]
             );
 
@@ -1212,8 +1134,8 @@ class PayablesController extends Controller
             $replenishment->status = 'PROCESSED';
             $replenishment->payable_id = $payable->id;
             $replenishment->processed_at = now();
-            $replenishment->created_by = auth()->id();
-            $replenishment->updated_by = auth()->id();
+            $replenishment->created_by = auth()->id() ?? 1;
+            $replenishment->updated_by = auth()->id() ?? 1;
             $replenishment->save();
 
             // Update fund balance
@@ -1651,68 +1573,72 @@ class PayablesController extends Controller
             }
 
             $payable->approve(auth()->id(), $request->remarks ?? 'Approved via mark as paid');
-            $payable->load(['contractor', 'debitAccount', 'creditAccount', 'vendorPayableAccount']);
+            $payable->load(['contractor', 'debitAccount', 'creditAccount', 'vendorPayableAccount', 'invoicePayments.vendorInvoice']);
 
             // IMPORTANT: Create journal entry ONLY when approved (financial impact)
             // Preserve approval workflow - only create journal entry after approval
-            if ($payable->debit_account_id && $payable->debitAccount) {
+            if ($payable->debit_account_id && $payable->credit_account_id) {
                 try {
-                    $contractorName = $payable->contractor ? $payable->contractor->name : 'Unknown';
-                    $journalEntry = $this->accountingService->createJournalEntry(
-                        'PAYABLE',
-                        $payable->id,
-                        "Payment to {$contractorName} - {$payable->voucher_number}",
-                        $payable->payment_date
-                    );
-
-                    // Add debit line (expense account)
-                    $this->accountingService->addJournalEntryLine(
-                        $journalEntry,
-                        $payable->debitAccount,
-                        $payable->amount,
-                        0,
-                        "Payment for {$payable->payment_for}"
-                    );
-
-                    // Add credit line - use vendor payable account if exists, otherwise use payment method account
-                    $creditAccount = $payable->vendorPayableAccount ?: $payable->creditAccount;
-                    if (!$creditAccount) {
-                        // Fallback: get payment method account
-                        $branchId = $payable->branch_id;
-                        $creditAccount = $this->accountingService->getAccountForPaymentMethod($payable->payment_type, $branchId);
-                    }
-
-                    if ($creditAccount) {
-                        $this->accountingService->addJournalEntryLine(
-                            $journalEntry,
-                            $creditAccount,
-                            0,
-                            $payable->amount,
-                            $payable->vendorPayableAccount 
-                                ? "Vendor payable - {$contractorName}"
-                                : "Payment via {$payable->payment_type}"
-                        );
-                    }
-
-                    // Post journal entry automatically
-                    $journalEntry->post();
-
-                    // Link payable to journal entry (if payables table has journal_entry_id column)
-                    if (DB::getSchemaBuilder()->hasColumn('payables', 'journal_entry_id')) {
+                    // USE AccountingService method - Single source of truth
+                    $journalEntry = $this->accountingService->createPayableJournalEntry($payable);
+                    
+                    if ($journalEntry) {
+                        // Link payable to journal entry
                         $payable->update(['journal_entry_id' => $journalEntry->id]);
+                        
+                        Log::info('Journal entry created for approved payable', [
+                            'payable_id' => $payable->id,
+                            'voucher_number' => $payable->voucher_number,
+                            'journal_entry_id' => $journalEntry->id,
+                            'journal_entry_number' => $journalEntry->entry_number,
+                            'amount' => $payable->amount
+                        ]);
                     }
-
-                    Log::info('Journal entry created for approved payable', [
-                        'payable_id' => $payable->id,
-                        'journal_entry_id' => $journalEntry->id,
-                        'amount' => $payable->amount
-                    ]);
                 } catch (\Exception $jeError) {
                     Log::error('Failed to create journal entry for approved payable', [
                         'payable_id' => $payable->id,
+                        'voucher_number' => $payable->voucher_number,
                         'error' => $jeError->getMessage()
                     ]);
                     // Don't fail the approval if journal entry fails, but log it
+                }
+            } else {
+                Log::warning('Payable approved but missing GL accounts', [
+                    'payable_id' => $payable->id,
+                    'voucher_number' => $payable->voucher_number,
+                    'debit_account_id' => $payable->debit_account_id,
+                    'credit_account_id' => $payable->credit_account_id
+                ]);
+            }
+
+            // IMPORTANT: If this payment is allocated to vendor invoices, create their journal entries now
+            // This ensures vendor invoice liabilities are recorded when payment is approved, not when invoice is approved
+            if ($payable->invoicePayments && $payable->invoicePayments->count() > 0) {
+                foreach ($payable->invoicePayments as $invoicePayment) {
+                    $invoice = $invoicePayment->vendorInvoice;
+                    
+                    // Only create journal entry if invoice doesn't have one yet and has required accounts
+                    if (!$invoice->journal_entry_id && $invoice->expense_account_id && $invoice->payable_account_id) {
+                        try {
+                            $invoice->createInvoiceJournalEntry();
+                            
+                            Log::info('Vendor invoice journal entry created when payment approved', [
+                                'invoice_id' => $invoice->id,
+                                'invoice_number' => $invoice->invoice_number,
+                                'payable_id' => $payable->id,
+                                'journal_entry_id' => $invoice->journal_entry_id,
+                                'amount' => $invoice->total_amount
+                            ]);
+                        } catch (\Exception $invJeError) {
+                            Log::error('Failed to create vendor invoice journal entry', [
+                                'invoice_id' => $invoice->id,
+                                'invoice_number' => $invoice->invoice_number,
+                                'payable_id' => $payable->id,
+                                'error' => $invJeError->getMessage()
+                            ]);
+                            // Don't fail the approval if invoice journal entry fails
+                        }
+                    }
                 }
             }
 
@@ -2002,11 +1928,14 @@ class PayablesController extends Controller
 
             // Calculate total from items
             $totalAmount = collect($request->items)->sum('amount');
+            
+            // Determine branch_id from first item's property or user's default
+            $branchId = $this->getBranchIdForPayable($request->items[0]['property_id'] ?? null);
 
             // Create the main payable
             $payable = Payable::create([
                 'voucher_number' => Payable::generateVoucherNumber(),
-                'receipt_number' => Payable::generateReceiptNumber(),
+                'receipt_number' => Payable::generateReceiptNumber($branchId),
                 'contractor_id' => $request->contractor_id,
                 'pay_to' => $request->pay_to,
                 'payment_date' => $request->payment_date,
@@ -2019,8 +1948,8 @@ class PayablesController extends Controller
                 'is_multi_unit' => true,
                 'approval_status' => 'DRAFT',
                 'status' => 'PENDING',
-                'created_by' => auth()->id(),
-                'branch_id' => $this->getBranchIdForPayable($request->items[0]['property_id'] ?? null)
+                'created_by' => auth()->id() ?? 1, // Fallback to user ID 1
+                'branch_id' => $branchId
             ]);
 
             // Create line items
@@ -2880,5 +2809,199 @@ class PayablesController extends Controller
         </html>';
 
         return $html;
+    }
+    
+    /**
+     * Create payment with invoice allocations
+     * This enables paying multiple invoices with a single payment
+     */
+    public function storeWithInvoiceAllocations(Request $request): JsonResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'vendor_id' => 'required|exists:contacts,id',
+            'payment_date' => 'required|date',
+            'payment_type' => 'required|in:CHEQUE,CASH,BANK_TRANSFER',
+            'cheque_number' => 'nullable|string|max:50',
+            'bank_transfer_number' => 'nullable|string|max:255',
+            'bank_account' => 'nullable|string|max:255',
+            'remarks' => 'nullable|string',
+            'expense_account_id' => 'required|exists:chart_of_accounts,id',
+            'payable_account_id' => 'required|exists:chart_of_accounts,id',
+            'invoice_allocations' => 'required|array|min:1',
+            'invoice_allocations.*.invoice_id' => 'required|exists:vendor_invoices,id',
+            'invoice_allocations.*.amount' => 'required|numeric|min:0.01',
+            'invoice_allocations.*.vat_amount' => 'nullable|numeric|min:0',
+            'invoice_allocations.*.discount' => 'nullable|numeric|min:0',
+            'invoice_allocations.*.notes' => 'nullable|string|max:500',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Validation failed',
+                'errors' => $validator->errors()
+            ], 422);
+        }
+
+        try {
+            DB::beginTransaction();
+
+            // Calculate total payment amount (including VAT)
+            $totalAmount = collect($request->invoice_allocations)->sum(function($allocation) {
+                return $allocation['amount'] + ($allocation['vat_amount'] ?? 0);
+            });
+            
+            // Determine branch_id
+            $branchId = $this->getBranchIdForPayable(null);
+
+            // Create the payment voucher
+            $paymentData = [
+                'voucher_number' => \App\Models\Payable::generateVoucherNumber(),
+                'receipt_number' => \App\Models\Payable::generateReceiptNumber($branchId),
+                'contractor_id' => $request->vendor_id,
+                'payment_date' => $request->payment_date,
+                'amount' => $totalAmount,
+                'payment_type' => $request->payment_type,
+                'cheque_number' => $request->cheque_number,
+                'payment_for' => 'SUPPLIER_PAYMENTS',
+                'bank_account' => $request->bank_account,
+                'remarks' => $request->remarks,
+                'debit_account_id' => $request->expense_account_id,  // GL Account to debit (expense/asset)
+                'credit_account_id' => $request->payable_account_id, // GL Account to credit (vendor payable)
+                'status' => 'PENDING',
+                'approval_status' => 'DRAFT',
+                'created_by' => auth()->id() ?? 1, // Fallback to user ID 1
+                'branch_id' => $branchId,
+            ];
+
+            $payment = \App\Models\Payable::create($paymentData);
+
+            // NOTE: Journal entry creation REMOVED from here
+            // It will be created when payment is approved via "Mark as Paid & Approve" in /finance/payables
+            // This ensures GL is only updated after proper approval workflow
+            
+            \Log::info('Payment with invoice allocations created (awaiting approval)', [
+                'payment_id' => $payment->id,
+                'voucher_number' => $payment->voucher_number,
+                'amount' => $totalAmount,
+                'vendor_id' => $request->vendor_id,
+                'status' => $payment->status,
+                'approval_status' => $payment->approval_status,
+                'note' => 'Journal entry will be created when payment is approved'
+            ]);
+
+            // Create invoice allocations and update invoices
+            $invoiceAllocationsData = [];
+            foreach ($request->invoice_allocations as $allocation) {
+                $invoice = \App\Models\VendorInvoice::findOrFail($allocation['invoice_id']);
+
+                // Validate invoice can be paid
+                if (!$invoice->canBePaid()) {
+                    throw new \Exception("Invoice {$invoice->invoice_number} cannot be paid in its current status");
+                }
+
+                // Validate allocation amount
+                if ($allocation['amount'] > $invoice->outstanding_amount) {
+                    throw new \Exception("Allocation amount exceeds outstanding amount for invoice {$invoice->invoice_number}");
+                }
+
+                // Record payment allocation
+                $discount = $allocation['discount'] ?? 0;
+                $notes = $allocation['notes'] ?? null;
+                $vatAmount = $allocation['vat_amount'] ?? 0;
+                $invoicePayment = $invoice->recordPayment($payment, $allocation['amount'], $discount, $notes, $vatAmount);
+                
+                $invoiceAllocationsData[] = [
+                    'invoice' => $invoice,
+                    'amount' => $allocation['amount'],
+                    'allocation' => $invoicePayment
+                ];
+            }
+
+            $payment->load(['contractor', 'creator', 'invoicePayments.vendorInvoice']);
+
+            DB::commit();
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Payment created with invoice allocations',
+                'data' => $payment
+            ], 201);
+
+        } catch (\Exception $e) {
+            DB::rollBack();
+            \Log::error('Failed to create payment with invoice allocations', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to create payment',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Get allocations for a payment
+     */
+    public function getAllocations($id): JsonResponse
+    {
+        try {
+            $payment = \App\Models\Payable::with([
+                'invoicePayments.vendorInvoice.vendor',
+                'invoicePayments.vendorInvoice.property',
+                'invoicePayments.vendorInvoice.unit'
+            ])->findOrFail($id);
+
+            return response()->json([
+                'success' => true,
+                'data' => $payment->invoicePayments
+            ]);
+
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to fetch allocations',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Get unpaid invoices summary for a vendor
+     */
+    public function getVendorUnpaidInvoices(Request $request, $vendorId): JsonResponse
+    {
+        try {
+            $invoices = \App\Models\VendorInvoice::where('vendor_id', $vendorId)
+                ->unpaid()
+                ->with(['property', 'unit', 'expenseAccount'])
+                ->orderBy('due_date', 'asc')
+                ->get();
+
+            $summary = [
+                'total_invoices' => $invoices->count(),
+                'total_outstanding' => $invoices->sum('outstanding_amount'),
+                'overdue_invoices' => $invoices->filter(fn($inv) => $inv->isOverdue())->count(),
+                'overdue_amount' => $invoices->filter(fn($inv) => $inv->isOverdue())->sum('outstanding_amount'),
+            ];
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'invoices' => $invoices,
+                    'summary' => $summary
+                ]
+            ]);
+
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to fetch unpaid invoices',
+                'error' => $e->getMessage()
+            ], 500);
+        }
     }
 }

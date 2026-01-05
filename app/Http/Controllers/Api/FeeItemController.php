@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Http\Controllers\API;
+namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\FeeItem;
@@ -35,6 +35,20 @@ class FeeItemController extends Controller
             }
 
             $feeItems = $query->orderBy('name')->get();
+
+            // Add usage statistics if requested (default: always include)
+            if ($request->get('with_usage', true)) {
+                $feeItems = $feeItems->map(function($item) {
+                    // Count usage in financial vouchers (receipts)
+                    // fee_item column contains the fee item name
+                    $voucherCount = \DB::table('financial_vouchers')
+                        ->where('fee_item', 'like', '%' . $item->name . '%')
+                        ->count();
+                    
+                    $item->usage_count = $voucherCount;
+                    return $item;
+                });
+            }
 
             return response()->json([
                 'success' => true,

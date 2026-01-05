@@ -25,6 +25,18 @@ class DashboardSummaryController extends Controller
     {
         $propertyIdParam = $request->query('property_id');
         $propertyId = $this->normalizePropertyId($propertyIdParam);
+        $realtime = $request->query('realtime', false);
+
+        // If realtime is requested, calculate directly from GL accounts
+        if ($realtime) {
+            $summary = $financeSummaryService->getRealTimeSummary();
+            $summary['property_id'] = $propertyId;
+            
+            return response()->json([
+                'success' => true,
+                'data' => $summary,
+            ]);
+        }
 
         $cacheKey = sprintf('dashboard:finance_summary:%s', $propertyId ?? 'all');
 
